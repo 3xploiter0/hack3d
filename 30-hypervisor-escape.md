@@ -1,326 +1,611 @@
-# Virtualization Hypervisor Escape — Lab
+# Hypervisor Enumeration & VM Detection — Lab
 
 ## Overview
 
-Hypervisor escape means breaking out of a VM to access the host hypervisor (ESXi, Hyper-V, Xen, QEMU/KVM). This is the holy grail of cloud attacks — escape your VM and access every other VM on the same host. All labs against your **own virtualized environment**.
+Before attempting any hypervisor exploit, you must identify your virtualization layer. This lab covers hypervisor detection, VM enumeration, attack surface mapping, and hardening checks — all using real, working commands. **Hypervisor escapes are rare, highly targeted, and require deep vulnerability research.** What you CAN do: identify the hypervisor, enumerate the attack surface, check patch levels, and know which CVEs apply.
 
 ---
 
 ## 1. Hypervisor Types
 
 ```
-Type 1 (Bare metal): ESXi, Hyper-V, Xen, KVM (acts as OS)
-Type 2 (Hosted): VirtualBox, VMware Workstation (runs on OS)
+Type 1 (Bare metal): ESXi, Hyper-V, Xen, KVM (operates directly on hardware)
+Type 2 (Hosted):     VirtualBox, VMware Workstation/Fusion (runs on host OS)
 ```
 
-### Attack surface
+### Attack surface model
 
 ```
-VM → Hypervisor → Hardware
-     ↑
-  Vulnerabilities here
+  Guest VM  -->  Hypervisor  -->  Host OS / Bare Metal
+      ↑
+  Virtual devices: e1000, VMXNET3, rtl8139, NVMe, virtio-blk,
+  USB (EHCI/XHCI), SVGA/QXL graphics, floppy controller
+  PV drivers: VMware Tools, Xen PV, virtio
+  Comm interfaces: VMCI (VMware), VMBus (Hyper-V), XenStore (Xen)
+  Shared features: clipboard, DnD, shared folders (HGFS), KVP
 ```
-
-- Virtual device drivers (VMware Tools, Xen PV drivers)
-- VM exit handling (hypervisor bugs when VM executes privileged instructions)
-- Shared memory / cut-and-paste
-- Network virtualization (VLAN hopping, VXLAN bugs)
 
 ---
 
-## 2. VM Escape via Virtual Device Bugs
+## 2. Detecting the Hypervisor from Inside a Linux VM
 
-### Check for VMware Tools version
+### systemd-detect-virt (most reliable)
 
 ```bash
-# Inside the VM
-vmware-toolbox-cmd --version
+systemd-detect-virt
+# Returns: kvm, qemu, vmware, oracle, microsoft, xen, none
 
-# Check for known CVEs in this version
-# CVE-2017-4901 — VMware Tools drag-and-drop vulnerability
-# CVE-2019-5514 — VMware Tools directory traversal
-# CVE-2021-21974 — OpenSLP heap overflow in ESXi
+systemd-detect-virt --vm
+systemd-detect-virt --container  # distinguish VM vs container
 ```
 
-### Exploit VMware drag-and-drop (CVE-2017-4901)
-
-```c
-// Exploit for drag-and-drop directory traversal
-// Allows reading host files from within the VM
-
-void read_host_file(const char *host_path) {
-    // VMware Tools handles drag-and-drop via RPCI
-    // Sends a file path, hypervisor reads it
-    // Directory traversal: "../../../etc/shadow"
-    
-    char rpci_cmd[256];
-    snprintf(rpci_cmd, sizeof(rpci_cmd),
-             "vmware-rpci toolbackup msg path=%s", host_path);
-    
-    // Returns the file content
-}
-```
-
----
-
-## 3. VM Escape via VMCI (VMware Communication Interface)
-
-VMCI is a virtual device for communication between VM and host.
-
-```c
-// Exploit VMCI to read host memory
-#include <stdio.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <linux/vmw_vmci.h>
-
-void vmci_escape() {
-    // Open VMCI device
-    int fd = open("/dev/vmci", O_RDWR);
-    if (fd < 0) {
-        perror("VMCI not available");
-        return;
-    }
-    
-    // Send crafted VMCI datagram
-    // Some versions allow arbitrary memory read/write
-    // through the VMCI control channel
-    
-    struct vmci_datagram dg;
-    dg.dst = VMCI_MAKE_HANDLE(VMCI_HYPERVISOR_CONTEXT_ID, VMCI_CONTROL_RESOURCE_ID);
-    dg.src = VMCI_MAKE_HANDLE(CONTEXT_ID, VMCI_CONTROL_RESOURCE_ID);
-    dg.payload_size = sizeof(exploit_payload);
-    
-    write(fd, &dg, sizeof(dg));
-}
-```
-
----
-
-## 4. QEMU/KVM Escape — Virtual Device Exploitation
-
-### QEMU virtual device attack surface
-
-```
-Network: e1000, rtl8139, virtio-net
-Storage: virtio-blk, IDE, SATA, NVMe
-Display: cirrus, vmware-svga, QXL
-USB: xhci, ehci
-Sound: ac97, hda
-```
-
-### Known QEMU exploits
+### dmidecode — BIOS/system information
 
 ```bash
-# CVE-2019-14378 — virtio-net heap overflow
-# CVE-2021-20255 — e1000e use-after-free
-# CVE-2015-5165 — RTL8139 memory leak
-# CVE-2017-2630 — nvme buffer overflow
-# CVE-2021-3545 — TPM use-after-free
+sudo dmidecode -s system-manufacturer
+# VMware:    "VMware, Inc."
+# QEMU/KVM:  "QEMU"
+# VirtualBox:"innotek GmbH"
+# Hyper-V:   "Microsoft Corporation"
+# Xen:       "Xen"
 
-# Check QEMU version
-qemu-system-x86_64 --version
+sudo dmidecode -s system-product-name
+# VMware:    "VMware Virtual Platform" / "VMware7,1"
+# QEMU/KVM:  "Standard PC (Q35 + ICH9, 2009)" / "KVM"
+# VirtualBox:"VirtualBox"
+# Hyper-V:   "Virtual Machine"
+# Xen:       "HVM domU"
+
+sudo dmidecode -t system | grep -E "Manufacturer|Product|Version|Serial"
 ```
 
-### Exploit QEMU e1000 NIC
-
-```c
-// The e1000 device emulation has a heap overflow
-// when handling crafted network packets
-// Sends a packet that corrupts QEMU heap
-// Gains code execution in the QEMU process (host)
-
-void qemu_e1000_exploit() {
-    // Craft raw socket packet
-    int sock = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-    
-    // The e1000 emulation doesn't properly validate
-    // header lengths, allowing out-of-bounds write
-    // to QEMU's heap
-}
-```
-
----
-
-## 5. Hyper-V Escape
-
-### Check Hyper-V version
-
-```powershell
-# Inside Windows VM on Hyper-V
-Get-WmiObject Win32_ComputerSystem | Select Model
-# Look for "Virtual Machine" — confirms Hyper-V
-```
-
-### Known Hyper-V vulnerabilities
+### /sys and /proc checks
 
 ```bash
-# CVE-2018-0952 — Hyper-V information disclosure
-# CVE-2019-0720 — Hyper-V DoS (blue screen host)
-# CVE-2020-17095 — Hyper-V elevation of privilege
-# CVE-2021-28476 — Hyper-V VM switch RCE (wormable!)
+# Xen specific
+cat /sys/hypervisor/type 2>/dev/null         # "xen" if Xen PV
+cat /sys/hypervisor/uuid 2>/dev/null
+cat /proc/xen/capabilities 2>/dev/null
+ls /dev/xen/ 2>/dev/null
 
-# Check patching level
-systeminfo | find "Hyper-V"
+# KVM specific
+cat /sys/class/dmi/id/product_name 2>/dev/null  # "KVM" on KVM guests
+
+# Generic DMI (no root needed)
+cat /sys/class/dmi/id/product_name 2>/dev/null
+cat /sys/class/dmi/id/sys_vendor 2>/dev/null
+cat /sys/class/dmi/id/product_version 2>/dev/null
+cat /sys/class/dmi/id/chassis_vendor 2>/dev/null
 ```
 
----
-
-## 6. Detecting Hypervisor from Inside VM
+### CPU detection
 
 ```bash
-# Linux — check for virtualization artifacts
-dmesg | grep -i hypervisor
-lscpu | grep Hypervisor
-cat /proc/cpuinfo | grep hypervisor
+lscpu | grep -i hypervisor
+# "Hypervisor vendor: KVM" or "Hypervisor vendor: VMware"
 
-# Check MAC address prefix
-ip link | grep ether
-# 00:05:69, 00:0C:29, 00:50:56 = VMware
-# 00:15:5D = Hyper-V
-# 08:00:27 = VirtualBox
-# 52:54:00 = QEMU/KVM
+cat /proc/cpuinfo | grep hypervisor | head -1
 
-# Check for specific drivers
-lsmod | grep -E "vbox|vmw|vmbus|xen|kvm"
+lscpu | grep "Model name"
+# QEMU:  "QEMU Virtual CPU version ..."
+# VMware/Hyper-V: presents a real Intel/AMD CPU model
 
-# Windows
-systeminfo | find "System Manufacturer"
-wmic bios get serialnumber
+# CPU topology (suspicious if all vCPUs are same core)
+lscpu -e
+# QEMU/KVM often puts all vCPUs on socket 0, core 0
+```
+
+### dmesg — kernel messages
+
+```bash
+dmesg | grep -iE "hypervisor|vmware|vbox|kvm|xen|hyper-v|virtual" | head -20
+
+# VMware:
+#   "VMware hypervisor detected"
+#   "vmw_vmci 0000:00:07.7: Found VMCI PCI device"
+# KVM:
+#   "KVM/CPU: features"
+#   "virtio-pci 0000:00:03.0: PCI->APIC IRQ"
+# VirtualBox:
+#   "vboxguest: major 0, IRQ 20"
+# Hyper-V:
+#   "Hyper-V: HvFlushGuestPhysicalAddressSpace"
 ```
 
 ---
 
-## 7. Xen Escape (PV Drivers)
+## 3. Kernel Modules — Loaded Virtualization Drivers
 
-Xen PV (paravirtualized) drivers have a large attack surface.
+```bash
+lsmod | grep -E "vmw|vbox|vmbus|xen|kvm|virtio"
 
-```c
-// Xen PV block front driver exploitation
-// Sends crafted I/O requests to the backend (dom0)
+# VMware drivers:
+#   vmw_vmci    - VMware Communication Interface
+#   vmxnet3     - VMware paravirtualized NIC
+#   vmw_balloon - VMware memory ballooning
+#   vmwgfx      - VMware SVGA graphics
+#   vmw_pvscsi  - VMware PVSCSI storage
 
-#include <xenctrl.h>
-#include <xen/io/blkif.h>
+# VirtualBox drivers:
+#   vboxguest   - VirtualBox Guest Additions
+#   vboxsf      - VirtualBox Shared Folders
+#   vboxvideo   - VirtualBox video
 
-void xen_blk_exploit() {
-    // Open Xen control interface
-    int xc_fd = xc_interface_open();
-    
-    // Send malicious block request
-    // With crafted sector numbers that cause an
-    // out-of-bounds write in the Xen backend
-    struct blkif_request req;
-    req.operation = BLKIF_OP_WRITE;
-    req.sector_number = 0xFFFFFFFF;  // Overflow
-    req.nr_segments = BLKIF_MAX_SEGMENTS_PER_REQUEST;
-}
+# KVM/QEMU drivers:
+#   virtio, virtio_pci, virtio_blk, virtio_net, virtio_scsi
+#   kvm, kvm_intel, kvm_amd (may not appear in guest)
+
+# Hyper-V drivers:
+#   hv_vmbus, hv_netvsc, hv_storvsc, hv_utils, hid_hyperv
+
+# Xen drivers:
+#   xen_blkfront, xen_netfront, xenfs, xen_privcmd
 ```
 
 ---
 
-## 8. Full Lab Script
+## 4. PCI Devices — Virtual Hardware Enumeration
+
+```bash
+lspci | grep -iE "vmware|virtio|xen|virtual|qemu|vbox"
+
+# VMware:
+#   00:07.7 System peripheral: VMware VMCI Bus Device
+#   00:0f.0 VGA compatible controller: VMware SVGA II Adapter
+#   02:00.0 Ethernet controller: VMware VMXNET3
+
+# VirtualBox:
+#   00:02.0 VGA compatible controller: InnoTek ... VirtualBox Graphics Adapter
+#   00:04.0 System peripheral: InnoTek ... VirtualBox Guest Service
+
+# QEMU/KVM:
+#   00:02.0 VGA compatible controller: Device 1234:1111 (QEMU Standard VGA)
+#   00:03.0 Ethernet controller: Red Hat, Inc. Virtio network device
+
+# Hyper-V:
+#   Synthetic devices via VMBus — not visible via lspci
+```
+
+### PCI vendor IDs
+
+| Vendor ID | Manufacturer |
+|---|---|
+| 0x15ad | VMware |
+| 0x1af4 | Red Hat VirtIO |
+| 0x80ee | VirtualBox (InnoTek) |
+| 0x5853 | Xen |
+
+```bash
+lspci -d 15ad:        # VMware devices only
+lspci -d 1af4:        # VirtIO devices only
+lspci -d 80ee:        # VirtualBox devices only
+```
+
+---
+
+## 5. MAC Address Prefix Detection
+
+```bash
+ip link show | grep -E "link/ether"
+
+# Known OUI prefixes:
+# 00:05:69  - VMware ESX
+# 00:0C:29  - VMware (Workstation/Fusion, most common)
+# 00:50:56  - VMware
+# 00:1C:14  - VMware
+# 00:15:5D  - Microsoft/Hyper-V
+# 08:00:27  - Oracle VirtualBox
+# 0A:00:27  - Oracle VirtualBox
+# 52:54:00  - QEMU/KVM (libvirt default)
+# 00:16:3E  - Xen
+# 00:1C:42  - Parallels
+
+# Automated check:
+MAC=$(ip link show | grep -m1 ether | awk '{print $2}' | cut -d: -f1-3)
+case "$MAC" in
+    "00:05:69"|"00:0c:29"|"00:50:56"|"00:1c:14") echo "VMware" ;;
+    "00:15:5d") echo "Hyper-V" ;;
+    "08:00:27"|"0a:00:27") echo "VirtualBox" ;;
+    "52:54:00") echo "QEMU/KVM (libvirt)" ;;
+    "00:16:3e") echo "Xen" ;;
+    "00:1c:42") echo "Parallels" ;;
+esac
+```
+
+---
+
+## 6. VMware-Specific Enumeration
+
+### VMware Tools version
+
+```bash
+vmware-toolbox-cmd --version 2>/dev/null || vmtoolsd --version 2>/dev/null
+dpkg -l | grep open-vm-tools 2>/dev/null     # Debian/Ubuntu
+rpm -qa | grep open-vm-tools 2>/dev/null       # RHEL/CentOS
+cat /etc/vmware-tools/manifest.txt 2>/dev/null
+vmware-checkvm -h 2>/dev/null
+```
+
+### VMCI (Virtual Machine Communication Interface)
+
+VMCI allows guest-to-host and guest-to-guest communication. It has been the vector for multiple VMware CVEs.
+
+```bash
+ls -la /dev/vmci 2>/dev/null
+ls -la /dev/vsock 2>/dev/null
+
+# Check VMCI PCI device
+lspci -d 15ad:0740
+# 00:07.7 System peripheral: VMware VMCI Bus Device
+
+# Check VMCI kernel module
+lsmod | grep vmw_vmci
+
+# VMCI version from dmesg
+dmesg | grep -i vmci
+# "VMware Virtual Machine Communication Interface, version 1.1.8.0"
+
+# VMCI socket connections
+ss -lx | grep vsock 2>/dev/null
+
+# Processes using VMCI
+lsof /dev/vmci 2>/dev/null
+```
+
+### VMware RPCI / shared folders (HGFS)
+
+```bash
+# Shared folders (HGFS — attack surface for CVE-2019-5521, CVE-2020-3976)
+mount | grep vmhgfs
+ls -la /mnt/hgfs/ 2>/dev/null
+
+# Memory balloon
+lsmod | grep vmmemctl
+```
+
+### VMware comprehensive check script
 
 ```bash
 #!/bin/bash
-# Hypervisor escape lab
-
-echo "========================================="
-echo "Virtualization Hypervisor Escape Lab"
-echo "========================================="
-
-# 1. Detect hypervisor
-echo ""
-echo "[1] Detecting hypervisor..."
-if [ -f /sys/hypervisor/type ]; then
-    echo "  Type: $(cat /sys/hypervisor/type)"
-fi
-
-if dmesg 2>/dev/null | grep -qi "vmware"; then
-    echo "  VMware detected"
-elif dmesg 2>/dev/null | grep -qi "kvm\|qemu"; then
-    echo "  KVM/QEMU detected"
-elif dmesg 2>/dev/null | grep -qi "vbox\|virtualbox"; then
-    echo "  VirtualBox detected"
-elif [ -f /proc/xen/capabilities ]; then
-    echo "  Xen detected"
-else
-    echo "  No hypervisor detected (bare metal?)"
-fi
-
-# 2. Check virtualization drivers
-echo ""
-echo "[2] Virtualization drivers:"
-lsmod 2>/dev/null | grep -E "vbox|vmw|vmbus|xen|kvm|virtio" | head -10
-
-# 3. Check MAC prefix
-echo ""
-echo "[3] MAC address (identifies hypervisor):"
-ip link show | grep ether | head -1 | awk '{print $2}'
-
-# 4. Check for VMCI device
-echo ""
+echo "=== VMware Detection ==="
+echo "[1] Manufacturer:"
+sudo dmidecode -s system-manufacturer 2>/dev/null || cat /sys/class/dmi/id/sys_vendor 2>/dev/null
+echo "[2] Product name:"
+sudo dmidecode -s system-product-name 2>/dev/null || cat /sys/class/dmi/id/product_name 2>/dev/null
+echo "[3] VMware Tools:"
+vmware-toolbox-cmd --version 2>/dev/null || echo "Not installed"
 echo "[4] VMCI device:"
-[ -c /dev/vmci ] && echo "  VMCI available (potential VMware escape vector)" || \
-  echo "  No VMCI"
-
-# 5. Version information
-echo ""
-echo "[5] Virtualization software versions:"
-if command -v vmware-toolbox-cmd &>/dev/null; then
-    echo "  VMware Tools: $(vmware-toolbox-cmd --version)"
-fi
-if command -v systemd-detect-virt &>/dev/null; then
-    echo "  Virt type: $(systemd-detect-virt)"
-fi
-
-# 6. Known CVE reference
-echo ""
-echo "[6] Famous hypervisor escapes:"
-echo "  CVE-2017-4901 — VMware drag-and-drop"
-echo "  CVE-2019-5514 — VMware Tools directory traversal"
-echo "  CVE-2015-5165 — QEMU RTL8139"
-echo "  CVE-2021-28476 — Hyper-V VM switch RCE"
-echo "  CVE-2021-21974 — ESXi OpenSLP heap overflow"
-echo "  VENOM (CVE-2015-3456) — QEMU floppy disk controller"
-
-echo ""
-echo "[+] Lab complete."
+ls -la /dev/vmci 2>/dev/null || echo "Not present"
+echo "[5] VMCI PCI:"
+lspci -d 15ad:0740 2>/dev/null || echo "Not present"
+echo "[6] VMware modules:"
+lsmod | grep -E "vmw|vmxnet|vsock" 2>/dev/null || echo "None loaded"
+echo "[7] VMware PCI:"
+lspci | grep -i vmware 2>/dev/null || echo "None found"
+echo "[8] MAC address:"
+ip link show | grep ether | awk '{print $2}' | head -1
+echo "[9] Shared folders:"
+mount | grep vmhgfs 2>/dev/null || echo "None mounted"
+echo "[10] /sys DMI:"
+for f in product_name sys_vendor product_version; do
+    cat /sys/class/dmi/id/$f 2>/dev/null
+done
 ```
 
 ---
 
-## Hypervisor Escape Tools
+## 7. QEMU/KVM-Specific Enumeration
 
-| Tool | Purpose |
-|---|---|
-| **VMware Tools** | Guest-to-host communication (attack surface) |
-| **VMCI** | VMware Communication Interface (high-risk) |
-| **QEMU-KVM** | Open-source hypervisor (many CVEs) |
-| **Xen** | PV driver interface (large attack surface) |
-| **Hyper-V** | Microsoft hypervisor (wormable switch exploit) |
-| **DLL side-loading** | Hypervisor process injection |
+```bash
+echo "=== QEMU/KVM Detection ==="
+
+# CPU info
+lscpu | grep -E "Vendor ID|Model name"
+grep -o "kvm_[a-z_]*" /proc/cpuinfo | sort -u
+
+# KVM paravirtualization messages
+dmesg | grep -i "kvm\|paravirtualized" | head -5
+
+# DMI product name
+cat /sys/class/dmi/id/product_name 2>/dev/null
+
+# VirtIO devices
+lspci | grep -i virtio
+ls -la /dev/vd[a-z]* 2>/dev/null  # VirtIO block devices
+
+# QEMU Guest Agent
+systemctl status qemu-guest-agent 2>/dev/null
+which qemu-ga 2>/dev/null
+
+# Check QEMU version from DMI
+cat /sys/class/dmi/id/product_version 2>/dev/null
+```
 
 ---
 
-## Known Hypervisor Escapes in History
+## 8. Hyper-V-Specific Enumeration
 
-| Year | Name | Hypervisor | Impact |
-|---|---|---|---|
-| 2007 | Blue Pill | AMD-V | Subverts hypervisor from within |
-| 2009 | Cloudburst | VMware | Full VM escape, weaponized |
-| 2015 | VENOM | QEMU | Floppy controller, read host memory |
-| 2019 | — | Hyper-V | Blue screen host from guest |
-| 2021 | — | ESXi | OpenSLP RCE, no auth needed |
+```bash
+# On Linux guest on Hyper-V:
+echo "=== Hyper-V Detection ==="
+
+sudo dmidecode -s system-manufacturer 2>/dev/null  # "Microsoft Corporation"
+sudo dmidecode -s system-product-name 2>/dev/null   # "Virtual Machine"
+lscpu | grep hypervisor
+
+# Hyper-V kernel modules
+lsmod | grep -E "hv_|hyperv"
+# hv_vmbus, hv_netvsc, hv_storvsc, hv_utils, hv_balloon
+
+# VMBus devices
+ls -la /sys/bus/vmbus/devices/ 2>/dev/null
+ls /sys/class/vmbus/ 2>/dev/null
+
+# KVP (Key-Value Pair exchange — host-guest comm)
+ls -la /var/lib/hyperv/ 2>/dev/null
+cat /var/lib/hyperv/.kvp_pool_* 2>/dev/null
+
+# Linux Integration Services version
+modinfo hv_vmbus | grep version 2>/dev/null
+dmesg | grep -i "hv_vmbus\|hyperv" | head -5
+```
+
+### Hyper-V from Windows guest (PowerShell)
+
+```powershell
+Get-WmiObject Win32_ComputerSystem | Select Manufacturer, Model
+# Manufacturer: Microsoft Corporation, Model: Virtual Machine
+
+Get-Service | Where-Object {$_.Name -like "*hyper*" -or $_.Name -like "*vmbus*"}
+Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters"
+Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization"
+```
+
+---
+
+## 9. VirtualBox-Specific Enumeration
+
+```bash
+echo "=== VirtualBox Detection ==="
+
+sudo dmidecode -s system-manufacturer 2>/dev/null  # "innotek GmbH"
+sudo dmidecode -s system-product-name 2>/dev/null   # "VirtualBox"
+
+lsmod | grep -E "vboxguest|vboxsf|vboxvideo"
+VBoxControl --version 2>/dev/null
+ls -la /opt/VBoxGuestAdditions-*/ 2>/dev/null
+
+lspci | grep -i "innotek\|virtualbox\|vbox"
+mount | grep vboxsf
+```
+
+---
+
+## 10. Xen-Specific Enumeration
+
+```bash
+echo "=== Xen Detection ==="
+
+ls /proc/xen/ 2>/dev/null
+cat /proc/xen/capabilities 2>/dev/null
+ls /dev/xen/ 2>/dev/null
+
+cat /sys/hypervisor/type 2>/dev/null             # "xen"
+cat /sys/hypervisor/version/major 2>/dev/null
+cat /sys/hypervisor/version/minor 2>/dev/null
+
+sudo dmidecode -s system-manufacturer 2>/dev/null  # "Xen"
+sudo dmidecode -s system-product-name 2>/dev/null   # "HVM domU"
+
+lsmod | grep -E "xen_blk|xen_net|xenfs|xen_pcifront"
+ls -la /dev/xvd[a-z]* 2>/dev/null
+
+# HVM vs PV check
+dmesg | grep -i "xen.*hvm\|xen.*pv"
+# "Booting paravirtualized kernel on Xen HVM" = HVM with PV drivers
+# "Booting paravirtualized kernel on Xen" = Full PV
+
+xenstore-read name 2>/dev/null
+xenstore-ls 2>/dev/null
+```
+
+---
+
+## 11. Comprehensive VM Detection Script
+
+This script aggregates all detection methods into one output:
+
+```bash
+#!/bin/bash
+# detect-hypervisor.sh — comprehensive hypervisor identification
+
+cat << 'BANNER'
+===========================================
+  Hypervisor / VM Detection Script
+===========================================
+BANNER
+
+HYPERVISOR="Unknown/Bare Metal"
+DETAILS=()
+
+# Method 1: systemd-detect-virt
+VIRT=$(systemd-detect-virt 2>/dev/null)
+[ -n "$VIRT" ] && [ "$VIRT" != "none" ] && DETAILS+=("systemd-detect-virt: $VIRT")
+
+# Method 2: DMI/SMBIOS
+if command -v dmidecode &>/dev/null; then
+    MFR=$(sudo dmidecode -s system-manufacturer 2>/dev/null ||
+          cat /sys/class/dmi/id/sys_vendor 2>/dev/null)
+    PROD=$(sudo dmidecode -s system-product-name 2>/dev/null ||
+           cat /sys/class/dmi/id/product_name 2>/dev/null)
+
+    case "${MFR,,}" in
+        *vmware*)   HYPERVISOR="VMware"; DETAILS+=("DMI: $MFR") ;;
+        *innotek*|*oracle*|*virtualbox*)
+                    HYPERVISOR="VirtualBox"; DETAILS+=("DMI: $MFR") ;;
+        *qemu*)     HYPERVISOR="QEMU/KVM"; DETAILS+=("DMI: $MFR") ;;
+        *microsoft*) HYPERVISOR="Hyper-V"; DETAILS+=("DMI: $MFR") ;;
+        *xen*)      HYPERVISOR="Xen"; DETAILS+=("DMI: $MFR") ;;
+        *parallels*) HYPERVISOR="Parallels"; DETAILS+=("DMI: $MFR") ;;
+    esac
+    [ -n "$PROD" ] && DETAILS+=("Product: $PROD")
+fi
+
+# Method 3: CPU flags
+CPU_HV=$(lscpu 2>/dev/null | grep "Hypervisor vendor" | awk -F: '{print $2}' | tr -d ' ')
+[ -n "$CPU_HV" ] && DETAILS+=("CPU hypervisor: $CPU_HV")
+
+# Method 4: MAC address prefix
+MAC=$(ip link show 2>/dev/null | grep -m1 "link/ether" | awk '{print $2}' | cut -d: -f1-3)
+case "$MAC" in
+    "00:0c:29"|"00:50:56"|"00:1c:14"|"00:05:69")
+        DETAILS+=("MAC: $MAC (VMware)") ;;
+    "00:15:5d") DETAILS+=("MAC: $MAC (Hyper-V)") ;;
+    "08:00:27"|"0a:00:27")
+        DETAILS+=("MAC: $MAC (VirtualBox)") ;;
+    "52:54:00") DETAILS+=("MAC: $MAC (QEMU/KVM)") ;;
+    "00:16:3e") DETAILS+=("MAC: $MAC (Xen)") ;;
+    "00:1c:42") DETAILS+=("MAC: $MAC (Parallels)") ;;
+esac
+
+# Method 5: Kernel modules
+for mod in vmw_vmci vmxnet3 vboxguest vboxsf virtio_blk hv_vmbus xen_blkfront; do
+    if lsmod 2>/dev/null | grep -q "$mod"; then
+        DETAILS+=("Module: $mod")
+    fi
+done
+
+# Method 6: PCI devices
+lspci 2>/dev/null | grep -qi vmware && DETAILS+=("PCI: VMware devices found")
+lspci 2>/dev/null | grep -qi "innotek\|virtualbox" && DETAILS+=("PCI: VirtualBox devices found")
+lspci 2>/dev/null | grep -qi virtio && DETAILS+=("PCI: VirtIO devices found")
+
+# Method 7: Tooling
+vmware-toolbox-cmd --version 2>/dev/null && DETAILS+=("VMware Tools: $(vmware-toolbox-cmd --version 2>/dev/null)")
+VBoxControl --version 2>/dev/null && DETAILS+=("VBox Additions: $(VBoxControl --version 2>/dev/null)")
+
+# Method 8: Xen-specific
+[ -d /proc/xen ] && DETAILS+=("Xen: /proc/xen present")
+[ -f /sys/hypervisor/type ] && DETAILS+=("Xen: /sys/hypervisor/type = $(cat /sys/hypervisor/type)")
+
+# Method 9: Device files
+[ -c /dev/vmci ] && DETAILS+=("Device: /dev/vmci exists (VMCI)")
+[ -c /dev/vsock ] && DETAILS+=("Device: /dev/vsock exists")
+
+echo ""
+echo "Detected: $HYPERVISOR"
+echo ""
+echo "=== Evidence ==="
+for d in "${DETAILS[@]}"; do echo "  [*] $d"; done
+echo ""
+echo "=== Attack Surface ==="
+case "$HYPERVISOR" in
+    VMware*)
+        echo "  VMCI     — guest-to-host communication (CVEs: 2017-4901, 2019-5514)"
+        echo "  HGFS     — shared folders (CVEs: 2019-5521, 2020-3976)"
+        echo "  SVGA     — 3D/video acceleration (CVEs: 2019-5522, 2020-3947)"
+        echo "  DnD      — drag-and-drop (CVE-2017-4901)" ;;
+    QEMU*|KVM*)
+        echo "  VirtIO   — paravirtualized devices"
+        echo "  e1000    — NIC emulation (most CVEs: 2015-5165, 2016-3710, 2021-20255)"
+        echo "  FDC      — floppy controller (CVE-2015-3456 VENOM)"
+        echo "  NVMe     — storage emulation (CVE-2017-2630)" ;;
+    VirtualBox*)
+        echo "  GuestAdd — shared folders, clipboard, DnD"
+        echo "  E1000    — legacy NIC emulation" ;;
+    Hyper-V*)
+        echo "  VMBus    — synthetic devices"
+        echo "  KVP      — Key-Value Pair exchange"
+        echo "  vSwitch  — virtual switch (CVE-2021-28476, CVSS 9.9)" ;;
+    Xen*)
+        echo "  XenStore — inter-domain communication"
+        echo "  PV blk/net frontend drivers" ;;
+esac
+```
+
+---
+
+## 12. Notable Hypervisor Escape CVEs (Real References)
+
+These are REAL CVEs with verified references. Where a public PoC exists, it requires specific unpatched versions and expert-level exploitation skill.
+
+| CVE | Hypervisor | Year | Type | PoC |
+|---|---|---|---|---|
+| **CVE-2015-3456** | QEMU/KVM | 2015 | Floppy controller BO (VENOM) | Public |
+| **CVE-2015-5165** | QEMU | 2015 | RTL8139 NIC memory leak to RCE | Public |
+| **CVE-2016-3710** | QEMU | 2016 | VGA emulation heap overflow | Public |
+| **CVE-2017-4901** | VMware | 2017 | Tools drag-and-drop function | Public |
+| **CVE-2017-2630** | QEMU | 2017 | NVMe emulation buffer overflow | Private |
+| **CVE-2019-5514** | VMware | 2019 | Tools directory traversal | Public |
+| **CVE-2019-5522** | VMware | 2019 | SVGA out-of-bounds write | Public |
+| **CVE-2019-14378** | QEMU | 2019 | SLiRP networking heap overflow | Public |
+| **CVE-2020-3947** | VMware | 2020 | SVGA use-after-free | Public |
+| **CVE-2020-3956** | VMware | 2020 | Cloud Director RCE | Public |
+| **CVE-2020-17095** | Hyper-V | 2020 | Privilege escalation | Private |
+| **CVE-2021-21974** | ESXi | 2021 | OpenSLP heap overflow (no auth) | Public |
+| **CVE-2021-21985** | vCenter | 2021 | vSAN plugin RCE | Public |
+| **CVE-2021-28476** | Hyper-V | 2021 | vSwitch RCE (CVSS 9.9, wormable) | APT only |
+| **CVE-2021-20255** | QEMU | 2021 | e1000e use-after-free | Public |
+| **CVE-2021-3545** | QEMU | 2021 | TPM emulation use-after-free | Public |
+
+**Legend**: "Public" = PoC available on GitHub/ExploitDB. "Private" = no public code. "APT only" = exploited in wild by advanced groups, no public code.
+
+---
+
+## 13. VM Hardening Quick Check
+
+```bash
+#!/bin/bash
+echo "=== VM Hardening Quick Check ==="
+
+FAILS=0
+
+echo ""
+echo "--- VMware ---"
+if [ -c /dev/vmci ]; then
+    echo "  [FAIL] VMCI device exists — disable via vmx: vmci0.present = \"FALSE\""
+    FAILS=$((FAILS+1))
+fi
+if mount | grep -q vmhgfs; then
+    echo "  [FAIL] Shared folders enabled — disable in VM settings"
+    FAILS=$((FAILS+1))
+fi
+if lsmod | grep -q vmwgfx; then
+    echo "  [WARN] 3D acceleration enabled (SVGA attack surface)"
+fi
+
+echo ""
+echo "--- QEMU/KVM ---"
+if lspci 2>/dev/null | grep -qi "rtl8139\|e1000"; then
+    echo "  [FAIL] Legacy NIC (rtl8139/e1000) — use virtio-net instead"
+    FAILS=$((FAILS+1))
+fi
+
+echo ""
+echo "--- Generic ---"
+VMVERSION=$(systemd-detect-virt 2>/dev/null)
+echo "  Hypervisor: ${VMVERSION:-unknown}"
+
+echo ""
+echo "Result: $FAILS issues found"
+if [ $FAILS -eq 0 ]; then
+    echo "[PASS] No obvious attack surface issues detected"
+else
+    echo "[FAIL] $FAILS attack surface issues to review"
+fi
+```
 
 ---
 
 ## Defense Notes
 
-- **Keep hypervisor patched** — most escapes are fixed CVEs
-- **Reduce attack surface** — disable unused virtual devices (sound, USB, serial)
-- **No shared folders** — VMware HGFS has had multiple escapes
-- **No drag-and-drop** — VMware DnD is the most exploited feature
-- **No 3D acceleration** — VMware SVGA has had exploits
-- **Minimize VMCI usage** — disable if not needed
-- **Micro-segmentation** — even if a VM escapes, limit lateral movement
-- After this lab: check what VMware Tools version your VMs run and whether any known CVEs apply
+- **Keep hypervisor patched** — most escapes are fixed CVEs; apply patches within 48 hours
+- **Reduce device attack surface** — disable unused virtual devices: sound, USB controller, serial ports, floppy controller
+- **Disable VMCI** if not needed (VMware): `vmci0.present = "FALSE"` in VMX
+- **Disable HGFS/shared folders** — responsible for multiple VMware escapes
+- **Disable drag-and-drop** and clipboard sharing (VMware)
+- **Use virtio devices** instead of legacy emulated devices (e1000, rtl8139) on KVM
+- **No 3D acceleration** — VMware SVGA has had multiple critical CVEs
+- **Apply micro-segmentation** — even if a VM escapes, network segmentation limits lateral movement
+- **Monitor ESXi/vCenter logs** for unusual guest-to-host operations
+- After this lab: identify your hypervisor, check its version against the CVE table above, and audit your VMX/libvirt XML for unnecessary devices

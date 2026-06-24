@@ -30,31 +30,83 @@ peinfo malware.exe
 exiftool malware.exe
 
 # Headers
-pdf --exe malware.exe  # View with pefile
-python3 << 'EOF'
-import pefile
-pe = pefile.PE("malware.exe")
+pecheck malware.exe
+readpe malware.exe | head -80
 
-# Sections
+# Section list
+readpe -S malware.exe
+```
+
+### Full PE Analysis with pefile
+
+```python
+#!/usr/bin/env python3
+# pe_analyzer.py — Full PE analysis script
+import pefile
+import sys
+import hashlib
+import os
+
+if len(sys.argv) < 2:
+    print(f"Usage: {sys.argv[0]} <malware.exe>")
+    sys.exit(1)
+
+target = sys.argv[1]
+pe = pefile.PE(target)
+
+# Hash
+with open(target, "rb") as f:
+    data = f.read()
+    print(f"SHA256: {hashlib.sha256(data).hexdigest()}")
+    print(f"MD5:    {hashlib.md5(data).hexdigest()}")
+
+# Compilation timestamp
+print(f"Compiled: {pe.FILE_HEADER.TimeDateStamp}")
+
+# Sections with entropy
+print(f"\n{'Section':<12} {'VA':>12} {'Size':>10} {'Entropy':>8} {'Packed?':>10}")
+print("-" * 55)
 for section in pe.sections:
-    print(f"{section.Name.decode().strip()}: "
-          f"VA=0x{section.VirtualAddress:x} "
-          f"Size=0x{section.Misc_VirtualSize:x} "
-          f"Entropy={section.get_entropy():.2f}")
+    name = section.Name.decode().rstrip('\x00')
+    va = section.VirtualAddress
+    size = section.Misc_VirtualSize
+    entropy = section.get_entropy()
+    packed = "** YES **" if entropy > 7.0 else ""
+    print(f"{name:<12} 0x{va:08x} {size:>10} {entropy:>7.2f} {packed:>10}")
 
 # Imports
-print("\nIMPORTS:")
+print("\n\nIMPORTS:")
 for entry in pe.DIRECTORY_ENTRY_IMPORT:
-    print(f"  {entry.dll.decode()}")
-    for imp in entry.imports:
-        print(f"    {imp.name.decode() if imp.name else hex(imp.address)}")
+    print(f"\n  {entry.dll.decode()}")
+    for imp in entry.imports[:8]:
+        name = imp.name.decode() if imp.name else f"ordinal({imp.ordinal})"
+        print(f"    {name}")
+    if len(entry.imports) > 8:
+        print(f"    ... and {len(entry.imports) - 8} more")
 
-# Exports (if any)
+# Exports
 if hasattr(pe, 'DIRECTORY_ENTRY_EXPORT'):
-    print("\nEXPORTS:")
-    for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
-        print(f"  {exp.name.decode()}")
-EOF
+    print("\n\nEXPORTS:")
+    for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols[:20]:
+        print(f"  {exp.name.decode() if exp.name else f'ordinal({exp.ordinal})'}")
+
+# Detect known packers by section names
+print("\n\nPACKER DETECTION:")
+packers = {
+    "UPX": ["UPX0", "UPX1"],
+    "MPRESS": [".mackt", ".adata"],
+    "ASPack": [".aspack", ".adata", ".aspack."],
+    "Themida": [".themida"],
+    "VMProtect": [".vmp0", ".vmp1"],
+}
+sections = [s.Name.decode().rstrip('\x00') for s in pe.sections]
+found = False
+for packer, secs in packers.items():
+    if any(s in sections for s in secs):
+        print(f"  ** Detected: {packer} **")
+        found = True
+if not found:
+    print("  No known packer signatures in section names")
 ```
 
 ### Detect packed PE
@@ -62,41 +114,11 @@ EOF
 High entropy (>7.0) in any section = likely packed.
 
 ```bash
-# Check entropy per section
-python3 << 'EOF'
-import pefile
-pe = pefile.PE("malware.exe")
-for s in pe.sections:
-    name = s.Name.decode().strip()
-    entropy = s.get_entropy()
-    print(f"{name}: entropy={entropy:.2f}")
-    if entropy > 7.0:
-        print(f"  ** LIKELY PACKED **")
-EOF
-```
+# Quick entropy check with ent
+ent malware.exe
 
-### Detect common packers
-
-```bash
-# UPX packer signature
-strings malware.exe | grep -i "UPX\|ASPack\|Themida\|VMProtect\|Enigma"
-
-# Section names of known packers
-python3 << 'EOF'
-import pefile
-pe = pefile.PE("malware.exe")
-packers = {
-    "UPX": ["UPX0", "UPX1"],
-    "MPRESS": [".mackt", ".adata"],
-    "ASPack": [".aspack"],
-    "Themida": [".themida"],
-    "VMProtect": [".vmp0", ".vmp1"],
-}
-sections = [s.Name.decode().strip() for s in pe.sections]
-for packer, secs in packers.items():
-    if any(s in sections for s in secs):
-        print(f"Packer: {packer}")
-EOF
+# Or with binwalk
+binwalk -E malware.exe
 ```
 
 ---
@@ -106,7 +128,7 @@ EOF
 ### ELF Structure
 
 ```
-ELF Header → Program Headers → Section Headers → Sections (.text, .data, .rodata, .bss)
+ELF Header → Program Headers → Section Headers → Sections (.text, .data, .rodata, .bss, .plt, .got)
 ```
 
 ### Analyze an ELF binary
@@ -114,31 +136,61 @@ ELF Header → Program Headers → Section Headers → Sections (.text, .data, .
 ```bash
 # Basic info
 file binary.elf
-readelf -h binary.elf  # Header
-readelf -l binary.elf  # Program headers
-readelf -S binary.elf  # Section headers
-readelf -s binary.elf  # Symbol table
-readelf -d binary.elf  # Dynamic section
+
+# Full header dump
+readelf -h binary.elf    # ELF Header
+readelf -l binary.elf    # Program Headers (segments — what the loader sees)
+readelf -S binary.elf    # Section Headers
+readelf -s binary.elf    # Symbol Table (functions, globals)
+readelf -d binary.elf    # Dynamic Section (shared lib info, RPATH, NEEDED)
+readelf -r binary.elf    # Relocations (GOT entries)
+readelf -n binary.elf    # Notes (build ID, ABI)
 
 # Dependencies
 ldd binary.elf
+readelf -d binary.elf | grep NEEDED
 
-# Strings
-strings binary.elf | head -50
-strings binary.elf | grep -E "http|https|api|key|password|token|secret"
+# Exported functions
+nm -D binary.elf | grep " T "
+objdump -T binary.elf | head -30
+
+# Extract strings and secrets
+strings binary.elf | grep -E "http|https|api|key|password|token|secret|flag|CTF"
+strings binary.elf | grep -E "[a-zA-Z0-9+/]{20,}" | head -10  # Base64 candidates
 ```
 
 ### Disassemble with objdump
 
 ```bash
-# Intel syntax
-objdump -d -M intel binary.elf
+# Intel syntax, full disassembly
+objdump -d -M intel binary.elf  > disasm.txt
 
 # Show specific function
 objdump -d -M intel binary.elf | grep -A50 "<main>:"
 
-# With source (if compiled with -g)
+# With source interleaved (if compiled with -g)
 objdump -S -M intel binary.elf | grep -A30 "<main>:"
+```
+
+### radare2/rizin Analysis
+
+```bash
+# Quick analysis
+r2 binary.elf
+> aaaa             # Analyze all (auto-analysis)
+> afl              # List all functions
+> s main           # Seek to main
+> pdf              # Print disassembly of current function
+> VV               # Visual mode (graph view)
+> iz               # List strings
+> ii               # List imports
+> iS               # List sections with entropy
+> iE               # Entrypoint
+> ?v sym.imp.puts  # Get address of imported puts
+
+# Or non-interactive:
+r2 -q -c "aaaa; afl" binary.elf
+r2 -q -c "aaaa; pdf @ main" binary.elf
 ```
 
 ---
@@ -148,112 +200,169 @@ objdump -S -M intel binary.elf | grep -A30 "<main>:"
 ### Detect UPX
 
 ```bash
-strings packed.exe | grep UPX
-# Or: "UPX!" appears in the file
+strings packed.exe | grep -i "UPX\|UPX!"
+# Or check section names: UPX0, UPX1
 ```
 
 ### Unpack
 
 ```bash
-# Standard unpack (if UPX)
+# Standard unpack
 upx -d packed.exe -o unpacked.exe
 
-# Manual unpack (if UPX modified or custom signature)
-# 1. Run in debugger until OEP (Original Entry Point)
-# 2. Dump process memory
-# 3. Rebuild import table with Scylla/ImpRec
+# Check if it worked
+file unpacked.exe
+
+# If UPX reports "CantUnpackException: file is modified/hacked — unpack failed"
+# It's been modified or has a custom signature. Use manual unpacking below.
 ```
 
-### OEP finding
+### Manual UPX Unpacking (Dump + Rebuild)
 
 ```bash
-# In x64dbg or Radare2:
-# UPX uses pushad/popad pattern
-# Break at: popad -> jump to OEP
-# OEP typically has a normal function prologue: push ebp; mov ebp, esp
+# UPX stub pattern:
+# 1. pushad / popad (save/restore all registers)
+# 2. Decompression loop
+# 3. Jump to OEP (Original Entry Point)
 
-# Radare2 approach
+# Find OEP with radare2:
 r2 packed.exe
-> aaaa  # Analyze all
-> afl  # List functions (OEP should stand out)
-> s sym.main  # Seek to main
+> aaaa
+> /c popad       # Search for popad (end of UPX stub)
+> s <popad_addr>  # Seek to popad
+> pdf @ $$+10     # Look for jump right after popad — that's OEP
+
+# Dump process from memory (use Scylla/x64dbg on Windows, or GDB on Linux ELF):
+# Linux UPX unpacking:
+upx -d binary.elf -o unpacked.elf
+
+# OR manually with GDB:
+gdb -q ./packed.elf
+> starti                   # Stop at first instruction
+> break *0x<OEP_address>   # Break at OEP (find from radare2)
+> continue
+# At OEP: dump memory to file with GDB's dump command
+> dump binary memory /tmp/unpacked.bin <start_addr> <end_addr>
 ```
 
 ---
 
 ## 4. Dynamic Analysis
 
-### strace (system call tracing)
+### strace — System call tracing
 
 ```bash
-# Trace all syscalls
+# Trace all syscalls to file
 strace -o trace.log ./suspicious_binary
 
 # Filter for network/file operations
-strace -e trace=open,openat,read,write,connect,sendto ./suspicious_binary
+strace -e trace=open,openat,read,write,connect,sendto,sendmsg ./suspicious_binary
 
-# Trace with timing
-strace -ttt -T ./suspicious_binary
+# Trace with absolute timestamps
+strace -ttt -T ./suspicious_binary 2>&1 | tee /tmp/strace_output.txt
+
+# Trace child processes
+strace -f -o full_trace.log ./suspicious_binary
+
+# Summary of syscalls
+strace -c ./suspicious_binary  # Print summary on exit
+
+# Detect anti-debug (ptrace check)
+strace -e trace=ptrace ./suspicious_binary
 ```
 
-### ltrace (library call tracing)
+### ltrace — Library call tracing
 
 ```bash
-# Trace library calls
+# Trace all library calls
 ltrace ./suspicious_binary
 
-# filter
-ltrace -e strcmp+strcpy+strlen ./suspicious_binary
+# Filter specific functions
+ltrace -e "strcmp+strcpy+strlen+malloc+free+system+execve" ./suspicious_binary
+
+# With timestamps
+ltrace -ttt ./suspicious_binary
+
+# Show call depth
+ltrace -n 2 ./suspicious_binary
 ```
 
-### GDB debugging
+### GDB debugging session
 
 ```bash
-# Set breakpoints and examine
 gdb -q ./suspicious_binary
-> break main
-> run
-> info registers
-> disassemble
-> x/10gx $rsp  # Examine stack
-> continue
-
-# Catch execution of functions
-> catch exec
-> catch syscall
-
-# Watch memory writes
-> watch *0xADDRESS
+> starti                         # Stop at _start (first instruction)
+> info files                     # Show memory layout
+> break main                     # Break at main
+> run arg1 arg2                  # Run with arguments
+> info registers                 # Show registers
+> x/20i $rip                     # Disassemble 20 instructions at RIP
+> x/20gx $rsp                    # Examine stack (20 quadwords hex)
+> stepi                          # Step one instruction
+> nexti                          # Step over call
+> finish                         # Run until function returns
+> catch syscall                  # Break on any syscall
+> watch *0xdeadbeef              # Watch memory address for writes
+> info sharedlibrary             # Show loaded libs
+> set follow-fork-mode child     # Follow child process on fork
 ```
 
 ---
 
-## 5. String Decryption
+## 5. String Decryption — Common Algorithms
 
 Malware often encrypts strings. Find the decryption routine.
 
 ```python
 #!/usr/bin/env python3
-# Common XOR decryption
-def xor_decrypt(data, key):
+# decrypt_strings.py — Common string decryption patterns
+import struct
+
+def xor_single_byte(data, key):
+    return bytes([b ^ key for b in data])
+
+def xor_multi_byte(data, key):
     return bytes([b ^ key[i % len(key)] for i, b in enumerate(data)])
 
-def rolling_xor(data, key):
-    result = []
+def xor_rolling(data, key):
+    """XOR with key plus previous plaintext byte"""
+    result = bytearray()
+    prev = 0
     for i, b in enumerate(data):
         k = key[i % len(key)]
-        result.append(b ^ k ^ (data[i-1] if i > 0 else 0))
+        plain = b ^ k ^ prev
+        result.append(plain)
+        prev = b  # Sometimes previous ciphertext, sometimes plaintext
     return bytes(result)
 
-# Examples
-encrypted = bytes.fromhex("1a2b3c4d5e6f")
-print(f"XOR with 0xAB: {xor_decrypt(encrypted, b'\xab')}")
+def add_sub_256(data, key):
+    """Simple ADD 0x?? or SUB 0x?? each byte"""
+    return bytes([(b + key) & 0xFF for b in data])
 
-# Multi-byte XOR
-print(f"XOR with 'key': {xor_decrypt(encrypted, b'keyy')}")
+def rc4_crypt(data, key):
+    """RC4 decryption — common in malware"""
+    S = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + S[i] + key[i % len(key)]) % 256
+        S[i], S[j] = S[j], S[i]
+    i = j = 0
+    result = bytearray()
+    for byte in data:
+        i = (i + 1) % 256
+        j = (j + S[i]) % 256
+        S[i], S[j] = S[j], S[i]
+        result.append(byte ^ S[(S[i] + S[j]) % 256])
+    return bytes(result)
 
-# RAX-based (detect via strace of strcmp)
-# Look for the decryption loop in disassembly
+# Usage examples
+encrypted = bytes.fromhex("1a2b3c4d5e6f708192a3b4c5d6e7f8")
+print(f"Single-byte XOR 0x55: {xor_single_byte(encrypted, 0x55)}")
+print(f"Multi-byte XOR 'KEY': {xor_multi_byte(encrypted, b'KEY')}")
+print(f"ADD 128 each byte:    {add_sub_256(encrypted, 128)}")
+
+# Detecting: look for loops in disassembly that XOR/ADD each byte
+# strace often reveals decrypted strings via write/send syscalls
 ```
 
 ---
@@ -262,11 +371,11 @@ print(f"XOR with 'key': {xor_decrypt(encrypted, b'keyy')}")
 
 ```bash
 #!/bin/bash
-# Reverse engineering lab
+# reverse_engineering_lab.sh — Full RE lab automation
 
 BINARY=$1
 if [ -z "$BINARY" ]; then
-    echo "Usage: $0 sample.exe or sample.elf"
+    echo "Usage: $0 <sample.exe or sample.elf>"
     echo "  (point to your own compiled binary)"
     exit 1
 fi
@@ -279,60 +388,83 @@ echo "========================================="
 # 1. File fingerprint
 echo ""
 echo "[1] File info:"
-file $BINARY
+file "$BINARY"
+echo ""
+ls -lh "$BINARY"
+sha256sum "$BINARY"
 
 # 2. Strings extraction
 echo ""
 echo "[2] Interesting strings:"
-strings $BINARY | grep -E "http|https|api|key|password|secret|token|c2|command|\\\\" | head -20
+echo "  --- URLs & IPs ---"
+strings "$BINARY" | grep -iE "https?://[a-zA-Z0-9._-]+" | head -10
+echo "  --- Secrets ---"
+strings "$BINARY" | grep -iE "api.?key|password|token|secret|flag|KEY" | head -10
+echo "  --- C2 / Commands ---"
+strings "$BINARY" | grep -iE "c2|command|beacon|rat|shell|connect|download" | head -10
+echo "  --- Paths ---"
+strings "$BINARY" | grep -E "^/(etc|home|tmp|var|proc|dev|sys)/" | head -10
 
-# 3. Entropy check
+# 3. Entropy check (packed detection)
 echo ""
-echo "[3] Entropy (packing detection):"
-if echo "$BINARY" | grep -qi "\.exe$" || strings "$BINARY" | grep -q "PE"; then
-    python3 -c "
+echo "[3] Entropy analysis:"
+if strings "$BINARY" | grep -q "PE\|MZ"; then
+    python3 << PEOF
 import pefile
 try:
-    pe = pefile.PE('$BINARY')
+    pe = pefile.PE("$BINARY")
     for s in pe.sections:
+        name = s.Name.decode().rstrip('\\x00')
         e = s.get_entropy()
-        flag = '** PACKED **' if e > 7.0 else ''
-        print(f'  {s.Name.decode().strip():10s} entropy={e:.2f} {flag}')
-except:
-    print('  Not a valid PE')
-" 2>/dev/null
+        flag = '** PACKED **' if e > 7.0 else '** SUSPICIOUS **' if e > 6.5 else ''
+        print(f"  {name:12s} entropy={e:.2f} {flag}")
+except Exception as ex:
+    print(f"  Error: {ex}")
+PEOF
+elif file "$BINARY" | grep -q "ELF"; then
+    readelf -S "$BINARY" 2>/dev/null | grep -E "\.text|\.rodata|\.data|PROGBITS" | while read line; do
+        echo "  $line"
+    done
 else
-    echo "  Use binwalk or ent $BINARY for entropy analysis"
+    # Generic entropy
+    ent "$BINARY" 2>/dev/null | head -5 || echo "  Install: sudo apt install ent"
 fi
 
 # 4. Symbols
 echo ""
-echo "[4] Exported/imported symbols:"
-if echo "$BINARY" | grep -qi "\.exe$"; then
-    python3 -c "
+echo "[4] Symbols & Imports:"
+if strings "$BINARY" | grep -q "PE\|MZ"; then
+    python3 << PEOF
 import pefile
-pe = pefile.PE('$BINARY')
+pe = pefile.PE("$BINARY")
 if hasattr(pe, 'DIRECTORY_ENTRY_IMPORT'):
     for entry in pe.DIRECTORY_ENTRY_IMPORT:
-        print(f'  {entry.dll.decode()}')
+        print(f"  {entry.dll.decode()}")
         for imp in entry.imports[:5]:
-            print(f'    {imp.name.decode() if imp.name else \"N/A\"}')
-" 2>/dev/null
+            name = imp.name.decode() if imp.name else f"ordinal({imp.ordinal})"
+            print(f"    {name}")
+PEOF
 else
-    readelf -s $BINARY 2>/dev/null | grep -E "FUNC|OBJECT" | head -20
+    echo "  Exported functions:"
+    nm -D "$BINARY" 2>/dev/null | grep " T " | head -15
+    echo ""
+    echo "  Dynamic dependencies:"
+    readelf -d "$BINARY" 2>/dev/null | grep NEEDED | sed 's/.*\[//' | sed 's/\]//' | head -15
 fi
 
-# 5. Disassemble main
+# 5. Disassembly (main function)
 echo ""
-echo "[5] Disassembly (main function):"
+echo "[5] Disassembly (main):"
 if file "$BINARY" | grep -q "ELF"; then
-    objdump -d -M intel "$BINARY" 2>/dev/null | grep -A30 "<main>:" | head -30
+    objdump -d -M intel "$BINARY" 2>/dev/null | grep -A40 "<main>:" | head -40
+elif command -v r2 &>/dev/null; then
+    r2 -q -c "aaaa; pdf @ main" "$BINARY" 2>/dev/null | head -40
 fi
 
-# 6. Check for known packers
+# 6. Packer detection
 echo ""
 echo "[6] Packer detection:"
-strings "$BINARY" | grep -iE "upx|aspack|themida|vmprotect|mpress|enigma" | head -5 || echo "  None detected"
+strings "$BINARY" | grep -iE "UPX!|ASPack|Themida|VMProtect|Enigma|MPRESS|themida|WinUpack|PECompact" | head -5 || echo "  No known packer strings found"
 
 echo ""
 echo "[+] Lab complete."
@@ -347,13 +479,15 @@ echo "[+] Lab complete."
 | `file` / `exiftool` / `peinfo` | File identification |
 | `readelf` / `objdump` | ELF/PE static analysis |
 | `strings` | Extract readable strings |
-| `radare2` / `rizin` | Full reverse engineering framework |
-| `Ghidra` | Decompiler (Java-based, free) |
+| `radare2` / `rizin` | Full reverse engineering framework (CLI) |
+| `Ghidra` | Decompiler (Java-based, free, NSA) |
 | `x64dbg` | Windows debugger |
-| `GDB` / `pwndbg` | Linux debugger |
-| `strace` / `ltrace` | Dynamic system call tracing |
+| `GDB` / `pwndbg` / `gef` | Linux debugger |
+| `strace` / `ltrace` | Dynamic system/library call tracing |
 | `UPX` | Packer/unpacker |
-| `PeStudio` | Windows malware analysis (free) |
+| `pefile` (Python) | Programmatic PE analysis |
+| `ent` / `binwalk` | Entropy analysis |
+| `PeStudio` | Windows malware triage (free) |
 
 ---
 
@@ -365,12 +499,15 @@ echo "[+] Lab complete."
 | `pop rbp; ret` | Function epilogue |
 | `call 0xADDR` | Function call |
 | `jmp 0xADDR` | Unconditional jump |
-| `je/jne/jg/jl` | Conditional jumps |
-| `lea rdi, [rip+0x1234]` | Load address of global variable |
-| `mov rdi, [rbp-0x8]` | Access local variable |
-| `cmp rax, rbx` | Compare |
-| `xor eax, eax` | Set to zero (common) |
-| `int 0x80` / `syscall` | System call (make request to kernel) |
+| `je/jne/jg/jl/jge/jle` | Conditional jumps (equal/not equal/greater/less/gte/lte) |
+| `lea rdi, [rip+0x1234]` | Load address of global variable/string |
+| `mov rax, [rbp-0x8]` | Access local variable |
+| `cmp rax, rbx` | Compare (sets flags for conditional jump) |
+| `xor eax, eax` | Clear register to zero (common x86_64) |
+| `test rax, rax` | Check if register is zero |
+| `syscall` | System call (Linux x86_64) |
+| `int 0x80` | System call (Linux x86 - 32-bit) |
+| `nop` / `0x90` | No operation (often used in NOP sleds) |
 
 ---
 

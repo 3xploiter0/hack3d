@@ -1,267 +1,379 @@
-# Live Forensics — What Your OS Leaks in Real-Time
+# Live Forensics — OS Leak Detection & Monitoring
 
 ## Overview
 
-Your OS constantly phones home and leaks data through DNS queries, NTP syncs, ICMP packets, ARP broadcasts, and background services. This is independent of what you do in the browser.
+Your operating system leaks data constantly: DNS queries, NTP syncs, background service telemetry, ARP broadcasts, and connection keep-alives. This is independent of what you do in the browser. Monitoring these leaks is essential to verify your privacy setup works.
 
 ---
 
-## 1. Monitor Live Connections
+## 1. Active Network Connections
 
-### All active connections (TCP/UDP)
+### View all established connections with process info
 
 ```bash
-# Show all active connections with process info
 sudo ss -tupna
+```
+- `-t` = TCP, `-u` = UDP, `-p` = show process, `-n` = numeric (no DNS), `-a` = all states
 
-# Continuous monitoring
-watch -n 1 'ss -tupna | grep ESTAB'
+### View listening services
 
-# Show listening services
+```bash
 sudo ss -tulpn
 ```
+- Shows which services are listening for connections and on what ports.
 
-### Raw packet capture
+### Real-time connection watch
 
 ```bash
-# Monitor all traffic in real-time
-sudo tcpdump -ni any
-
-# Filter by port (e.g., DNS queries on port 53)
-sudo tcpdump -ni any port 53
-
-# Show HTTP requests (unencrypted only)
-sudo tcpdump -ni any port 80 -A
-
-# Save to file for later analysis
-sudo tcpdump -ni any -w capture.pcap
+watch -n 0.5 'sudo ss -tupna | grep -E "ESTAB|SYN"'
 ```
 
-### Monitor with nethogs (per-process bandwidth)
+### Per-process network usage
 
 ```bash
 sudo apt install -y nethogs
 sudo nethogs
 ```
+- Interactive, shows KB/s per process. Press `m` to cycle display modes.
 
----
-
-## 2. DNS Leaks — The Biggest Privacy Hole
-
-### Watch live DNS queries
-
-```bash
-# Bind9 query logging
-sudo rndc querylog
-
-# tcpdump DNS
-sudo tcpdump -ni any port 53
-
-# systemd-resolved monitor
-sudo resolvectl monitor
-```
-
-### See exactly what your system is resolving
-
-```bash
-# Install dnstop
-sudo apt install -y dnstop
-sudo dnstop -i any
-```
-
-### Check if your DNS leaks outside VPN/Tor tunnel
-
-```bash
-# While connected to VPN, run:
-sudo tcpdump -ni any port 53
-
-# If any queries go to your ISP's DNS server instead of your VPN's → leak
-```
-
-### Fix DNS leaks
-
-```bash
-# Use dnscrypt-proxy (encrypted DNS)
-sudo apt install -y dnscrypt-proxy
-sudo systemctl enable --now dnscrypt-proxy
-
-# Or force all DNS over Tor
-echo "nameserver 127.0.0.1" | sudo tee /etc/resolv.conf
-# Run Tor on port 53 (requires disabling systemd-resolved)
-```
-
----
-
-## 3. NTP (Network Time) Leaks
-
-Your system syncs time via NTP, revealing your real location/IP:
-
-```bash
-# See configured NTP servers
-timedatectl show-timesync
-
-# Monitor NTP traffic
-sudo tcpdump -ni any port 123
-
-# Force NTP through Tor (add to torrc):
-# DNSPort 5353
-# Use Tor's SOCKS for NTP
-
-# Or use a privacy NTP pool
-sudo timedatectl set-ntp false
-# Manually set time using Tor + ntpdate
-```
-
----
-
-## 4. ICMP & Network Discovery Leaks
-
-### Ping / ICMP
-
-```bash
-# Monitor ICMP packets
-sudo tcpdump -ni any icmp
-```
-
-Systems ping gateways, check connectivity, and do path MTU discovery — all revealing your real network.
-
-### ARP (local network discovery)
-
-```bash
-# Watch ARP requests (reveals you're on the network)
-sudo tcpdump -ni any arp
-```
-
-Every device on a local network sees your ARP requests — your MAC and IP are exposed to LAN peers even through VPN/Tor.
-
----
-
-## 5. System Service Leaks
-
-### Background services phoning home
-
-```bash
-# Ubuntu/Debian: apt update checks, popularity contest
-# Check what's contacting the internet:
-sudo lsof -i
-
-# Disable popularity contest
-sudo dpkg-reconfigure popularity-contest
-# → select "No"
-
-# Check for cloud/telemetry services
-systemctl list-units | grep -E "(ubuntu|snap|whoopsie|apport)"
-```
-
-### Snap packages
-
-Snap auto-updates bypass your proxy settings and phone Canonical's servers:
-
-```bash
-# See snap connections
-snap connections
-
-# Block snap traffic
-sudo ufw deny out to api.snapcraft.io
-```
-
-### System telemetry (Ubuntu)
-
-```bash
-# Check whoopsie (crash reporting)
-systemctl status whoopsie
-sudo systemctl disable whoopsie
-```
-
----
-
-## 6. Check All Current System Connections
-
-One-liner overview:
-
-```bash
-# Show all processes with network connections
-for pid in $(ls /proc | grep -E '^[0-9]+$'); do
-  if [ -r /proc/$pid/fd ]; then
-    sockets=$(ls -l /proc/$pid/fd 2>/dev/null | grep socket | wc -l)
-    if [ "$sockets" -gt 0 ]; then
-      name=$(cat /proc/$pid/comm 2>/dev/null)
-      echo "$pid ($name): $sockets socket(s)"
-    fi
-  fi
-done
-```
-
-### Real-time process traffic
+### Per-host bandwidth
 
 ```bash
 sudo apt install -y iftop
-sudo iftop -i any
+sudo iftop -i any -P
+```
+- `-P` shows ports. Shows bandwidth usage by remote host in real-time.
+
+---
+
+## 2. Raw Packet Capture
+
+### Capture all traffic
+
+```bash
+sudo tcpdump -ni any
+```
+
+### Capture DNS only (port 53)
+
+```bash
+sudo tcpdump -ni any port 53
+```
+
+### Capture HTTP requests (unencrypted only)
+
+```bash
+sudo tcpdump -ni any 'port 80' -A
+```
+
+### Capture and save to file for analysis
+
+```bash
+sudo tcpdump -ni any -w capture.pcap -c 10000
+```
+- `-c 10000` stops after 10,000 packets. Analyze with Wireshark later: `wireshark capture.pcap`
+
+### Filter by destination IP (spot connections to specific hosts)
+
+```bash
+sudo tcpdump -ni any host 1.2.3.4
+```
+
+### Detect outbound connections on non-standard ports (potential C2)
+
+```bash
+sudo tcpdump -ni any 'tcp[tcpflags] & (tcp-syn) != 0' and not port 80 and not port 443
+```
+- Shows SYN packets to non-HTTP ports (possible data exfiltration).
+
+---
+
+## 3. DNS Leak Detection (Critical)
+
+### Monitor all DNS queries in real time
+
+```bash
+sudo tcpdump -ni any port 53
+```
+
+### Check which DNS server your system is using
+
+```bash
+resolvectl status
+```
+
+Shows DNS servers per interface. Verify they match your VPN/Tor configuration.
+
+### DNS query monitoring with dnstop
+
+```bash
+sudo apt install -y dnstop
+sudo dnstop -l 4 wg0   # Replace wg0 with your active interface
+```
+
+### Check if DNS is leaking outside VPN tunnel
+
+```bash
+# Terminal 1: Monitor DNS
+sudo tcpdump -ni any port 53
+
+# Terminal 2: Trigger a query
+nslookup google.com
+
+# If ANY query appears on your physical interface (not wg0), you have a DNS leak
+```
+
+### DNS leak fix — lock DNS to VPN
+
+```bash
+# Force resolv.conf to use VPN DNS
+echo "nameserver 1.1.1.1" | sudo tee /etc/resolv.conf
+sudo chattr +i /etc/resolv.conf  # Immutable — prevents overwrite by DHCP
+# To undo: sudo chattr -i /etc/resolv.conf
 ```
 
 ---
 
-## 7. Log Files — What's Being Recorded
+## 4. Process-Level Connection Audit
+
+### All processes with network connections
 
 ```bash
-# System auth logs (who logged in, when)
-sudo journalctl -u sshd
+sudo lsof -i -P -n
+```
 
-# All system logs related to connections
-journalctl -f | grep -E "(connection|DNS|resolve|network)"
+### Filter by connection state
 
-# Browser history (Firefox)
-cat ~/.mozilla/firefox/*.default/places.sqlite | sqlite3
+```bash
+sudo lsof -i -P -n | grep ESTABLISHED | awk '{print $1, $3, $9}' | sort -u
+```
+- Shows: process name, user, and remote address for each established connection.
 
-# Bash history
-cat ~/.bash_history
+### List processes with the most open sockets
 
-# Last login times
-last -a
+```bash
+sudo ss -tupna | awk '{print $7}' | sort | uniq -c | sort -rn | head -20
+```
+
+### Find processes connecting to a specific IP
+
+```bash
+sudo lsof -i -P -n | grep "1.2.3.4"
 ```
 
 ---
 
-## 8. Live Forensics Checklist
+## 5. Background Service Telemetry Leaks
 
-Run this sequence to audit a live system:
+### Check for phoning-home services (Ubuntu)
 
 ```bash
-# 1. Active connections
-echo "=== ACTIVE CONNECTIONS ==="
-ss -tupna
+# Crash reporting
+systemctl status whoopsie 2>/dev/null && echo "whoopsie is RUNNING" || echo "whoopsie not found"
 
-# 2. DNS queries (while you browse)
-echo "=== DNS MONITOR (10s) ==="
-sudo timeout 10 tcpdump -ni any port 53 2>/dev/null
+# Unattended-upgrades
+systemctl status unattended-upgrades 2>/dev/null
 
-# 3. Listening services
-echo "=== LISTENING SERVICES ==="
-ss -tulpn
+# Snap auto-refresh
+snap refresh --time 2>/dev/null
 
-# 4. Background phoning home
-echo "=== BACKGROUND INTERNET PROCS ==="
-lsof -i
+# PackageKit (auto-checks updates)
+systemctl status packagekit 2>/dev/null
+```
 
-# 5. ARP table
-echo "=== ARP TABLE ==="
+### Disable telemetry
+
+```bash
+# Disable crash reporting (whoopsie)
+sudo systemctl disable --now whoopsie 2>/dev/null
+
+# Disable popularity-contest (package usage stats)
+echo "popularity-contest popularity-contest/participate boolean false" | sudo debconf-set-selections
+sudo dpkg-reconfigure -f noninteractive popularity-contest 2>/dev/null
+
+# Block snap auto-refresh connections
+sudo ufw deny out to api.snapcraft.io 2>/dev/null
+```
+
+### Check for hidden network activity
+
+```bash
+# Every 5 seconds, list all NEW connections
+watch -n 5 'sudo cat /proc/net/tcp /proc/net/udp | awk "{print \$2}" | sort -u'
+```
+
+---
+
+## 6. NTP (Time Sync) Leaks
+
+NTP queries reveal your real IP and geographic region.
+
+### Check current NTP config
+
+```bash
+timedatectl show-timesync
+cat /etc/systemd/timesyncd.conf
+```
+
+### Monitor NTP traffic
+
+```bash
+sudo tcpdump -ni any port 123
+```
+
+### Disable automatic NTP
+
+```bash
+sudo timedatectl set-ntp false
+sudo systemctl disable --now systemd-timesyncd 2>/dev/null
+```
+
+### Manual time set (no network leak)
+
+```bash
+sudo date -s "2026-06-24 14:30:00"
+sudo hwclock --systohc
+```
+
+---
+
+## 7. ARP and ICMP Leaks
+
+### Monitor ARP traffic (MAC address exposure to LAN)
+
+```bash
+sudo tcpdump -ni any arp
+```
+
+Every device on your local network sees your ARP requests — your MAC and IP are exposed to LAN peers even through VPN/Tor.
+
+### View ARP table
+
+```bash
 arp -a
+ip neigh show
+```
 
-# 6. Routing table
-echo "=== ROUTING TABLE ==="
-ip route
+### Monitor ICMP (ping, network discovery)
 
-# 7. Check if Tor/VPN is actually routing
-echo "=== EXTERNAL IP ==="
-curl -s ifconfig.me
+```bash
+sudo tcpdump -ni any icmp
+```
+
+### Block ICMP (disable ping response)
+
+```bash
+echo "net.ipv4.icmp_echo_ignore_all = 1" | sudo tee -a /etc/sysctl.d/99-icmp.conf
+sudo sysctl --system
 ```
 
 ---
 
-## Privacy Notes
+## 8. Log File Inspection
 
-- Most distributions (Ubuntu, Windows, macOS) phone home for updates, telemetry, NTP, DNS
-- Default Firefox/Chrome make pre-emptive connections (safebrowsing, auto-update, extension pings)
-- Background traffic can leak your real IP even while Tor/VPN is connected
-- The cleanest approach: **Tails OS** (no persistent background services, all forced through Tor)
-- Second best: **custom firewall rules** that block everything except your VPN/Tor interface
+### Who logged in and when
+
+```bash
+last -a -n 20
+lastlog
+```
+
+### SSH authentication logs
+
+```bash
+sudo journalctl -u ssh --no-pager -n 50
+```
+
+### System logs with network-related entries
+
+```bash
+sudo journalctl -f | grep -iE "network|dns|resolve|connect|dhcp"
+```
+
+### Check bash history
+
+```bash
+history
+cat ~/.bash_history
+```
+
+### Firefox browsing history (SQLite)
+
+```bash
+find ~/.mozilla/firefox -name "places.sqlite" -exec sqlite3 {} "SELECT url, datetime(last_visit_date/1000000,'unixepoch') FROM moz_places ORDER BY last_visit_date DESC LIMIT 20;" \;
+```
+
+---
+
+## 9. Full Live Forensics Checklist
+
+Run this script to audit your live system:
+
+```bash
+#!/bin/bash
+# Live Forensics Snapshot
+# Run: bash forensics-snapshot.sh
+
+echo "==========================================="
+echo " LIVE FORENSICS SNAPSHOT — $(date)"
+echo "==========================================="
+
+echo -e "\n[1] ACTIVE CONNECTIONS (ESTABLISHED)"
+sudo ss -tupna state established 2>/dev/null | head -30
+
+echo -e "\n[2] LISTENING SERVICES"
+sudo ss -tulpn | head -20
+
+echo -e "\n[3] DNS QUERIES (last 5 sec)"
+sudo timeout 5 tcpdump -ni any port 53 -c 20 2>/dev/null
+
+echo -e "\n[4] BACKGROUND PROCESSES WITH NETWORK"
+sudo lsof -i -P -n 2>/dev/null | awk '{print $1, $3, $9}' | sort -u | head -20
+
+echo -e "\n[5] ARP TABLE (LAN peers)"
+arp -a 2>/dev/null
+
+echo -e "\n[6] ROUTING TABLE"
+ip route show
+
+echo -e "\n[7] DNS SERVERS IN USE"
+resolvectl status 2>/dev/null | grep "DNS Server\|Current DNS" | head -10
+
+echo -e "\n[8] EXTERNAL IP"
+curl -s ifconfig.me 2>/dev/null && echo
+
+echo -e "\n[9] NTP STATUS"
+timedatectl show-timesync 2>/dev/null | grep -E "ServerName|PollInterval"
+
+echo -e "\n[10] RECENT USER ACTIVITY"
+last -a -n 5
+
+echo -e "\n==========================================="
+echo " SNAPSHOT COMPLETE"
+echo "==========================================="
+```
+
+Save as `forensics-snapshot.sh` and run:
+
+```bash
+chmod +x forensics-snapshot.sh
+sudo bash forensics-snapshot.sh
+```
+
+---
+
+## Defense Notes
+
+- **DNS leaks are the #1 privacy failure.** Always verify DNS traffic is tunneled through your VPN/Tor.
+- Ubuntu and Fedora phone home for updates, telemetry, connectivity checks, and time sync — all exposing your real IP.
+- Snaps auto-update and bypass proxy settings. Prefer apt/deb packages for privacy-sensitive systems.
+- Firefox makes pre-emptive connections: SafeBrowsing, auto-update, extension pings, captive portal detection.
+- Use **Tails OS** for guaranteed zero-leak operation — all traffic forced through Tor at the kernel level.
+- Second-best: custom iptables rules blocking everything except VPN/Tor interfaces.
+- Check regularly: `sudo lsof -i -P -n` and `sudo tcpdump -ni any port 53`. You'll be surprised what's phoning home.
+
+---
+
+## Legal Warning
+
+Monitoring your own network traffic is legal and essential for security. Monitoring traffic on networks you do not own may violate wiretapping laws. Only use tcpdump and packet capture on systems and networks you own or have explicit written permission to audit.

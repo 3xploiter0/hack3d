@@ -2,316 +2,388 @@
 
 ## Overview
 
-Steganography hides data inside other data (images, audio, video, text) so the message appears to be something innocent. Unlike encryption which screams "I'm hiding something," steganography conceals the very existence of the message.
+Steganography conceals data within innocent-looking carrier files (images, audio, video, text). Unlike encryption — which announces "I'm hiding something" — steganography hides the very existence of the message. Combined with encryption, it provides both secrecy and deniability.
 
 ---
 
-## 1. Image Steganography
+## Warning
 
-### LSB (Least Significant Bit) — Basic
+Steganography is not encryption. Always encrypt data BEFORE embedding it. Never embed plaintext. Known stego tools leave detectable signatures — assume sophisticated adversaries can detect the use of these tools, even if they cannot extract the content without the passphrase.
 
-Hides data in the least significant bits of pixel color values. Human eye can't detect the change.
+---
 
-### Using steghide
+## 1. steghide — Image & Audio Embedding (JPEG, BMP, WAV)
 
-```bash
-sudo apt install -y steghide
-```
+steghide embeds data in the least significant bits of image or audio files and encrypts with AES-128 before embedding.
 
-**Embed a message in an image:**
+### Install
 
 ```bash
-steghide embed -cf cover.jpg -ef secret.txt -p passphrase
-# -cf = cover file (image)
-# -ef = embed file (message)
-# -p  = passphrase
+sudo apt update && sudo apt install -y steghide
 ```
 
-**Extract a message from an image:**
+### Embed a file into an image
 
 ```bash
-steghide extract -sf stego.jpg -p passphrase
+steghide embed -cf cover.jpg -ef secret.txt -p "your-passphrase"
 ```
+- `-cf` = cover file (the innocent image)
+- `-ef` = embed file (the secret you want to hide)
+- `-p`  = passphrase (steghide encrypts with AES-128 using this)
 
-**Check if a file has embedded data (no passphrase needed):**
+The output filename is automatically the same as the cover file. To specify a different output file:
 
 ```bash
-steghide info file.jpg
+steghide embed -cf cover.jpg -ef secret.txt -p "pass" -sf stego.jpg
 ```
+- `-sf` = stego file (output filename)
 
-### Using steghide with encryption
+### Extract hidden data
 
 ```bash
-# steghide automatically encrypts with 128-bit AES before embedding
-steghide embed -cf cover.jpg -ef message.txt -p "strong password"
+steghide extract -sf stego.jpg -p "your-passphrase"
 ```
 
-### Steganography with zsteg (PNG/BMP)
+Without `-xf`, it extracts to the original filename. To specify output:
+
+```bash
+steghide extract -sf stego.jpg -p "pass" -xf extracted.txt
+```
+
+### Check if a file contains embedded data
+
+```bash
+steghide info cover.jpg
+steghide info stego.jpg   # Shows if data is embedded (but not what)
+```
+
+### Capacity test — how much can an image hold?
+
+```bash
+steghide info cover.jpg
+# Output shows: "capacity: 15.3 KB" — the maximum embeddable payload size
+```
+
+### Embed with a randomly generated passphrase
+
+```bash
+PASSPHRASE=$(openssl rand -base64 24)
+echo "$PASSPHRASE"  # Save this — you need it to extract
+steghide embed -cf cover.jpg -ef secret.txt -p "$PASSPHRASE"
+```
+
+### GnuPG + steghide workflow (encrypt before hiding)
+
+```bash
+# 1. Encrypt message symmetrically with AES256
+gpg --symmetric --cipher-algo AES256 --output secret.txt.gpg secret.txt
+
+# 2. Embed the encrypted blob
+steghide embed -cf vacation.jpg -ef secret.txt.gpg -p "embed-pass"
+
+# 3. On the receiving end:
+steghide extract -sf vacation.jpg -p "embed-pass" -xf secret.txt.gpg
+gpg --decrypt --output restored.txt secret.txt.gpg
+```
+
+---
+
+## 2. zsteg — PNG/BMP Steganalysis & Detection
+
+zsteg detects and extracts LSB-steganography from PNG and BMP images. It scans all possible bit planes and color channels.
+
+### Install
 
 ```bash
 sudo apt install -y ruby
-gem install zsteg
-
-# Detect hidden data in PNG/BMP
-zsteg image.png
-
-# Extract LSB data
-zsteg -E b1,rgb,lsb image.png
+gem install zsteg --user-install
 ```
 
-### Using stegsolve (GUI)
+After install, run from `~/.local/share/gem/ruby/*/bin/zsteg` or add to PATH:
 
 ```bash
-# Java-based GUI tool for visual steganalysis
-wget http://www.caesum.com/handbook/Stegsolve.jar
-java -jar Stegsolve.jar
+export PATH="$HOME/.local/share/gem/ruby/$(ruby -e 'print RbConfig::CONFIG["ruby_version"]')/bin:$PATH"
 ```
 
-### Text in images with outguess
+### Detect hidden data in a PNG
+
+```bash
+zsteg image.png
+```
+
+Scans for LSB, MSB, all bit positions, and color planes. Output shows findings with byte offsets.
+
+### Extract specific bit plane
+
+```bash
+zsteg -E b1,rgb,lsb,xy image.png > extracted.bin
+```
+- `b1` = bit 1 (LSB), `rgb` = all color channels, `lsb` = least significant bit first
+
+### Check all bit planes at once
+
+```bash
+zsteg -a image.png
+```
+
+### Pipe to strings for human-readable data
+
+```bash
+zsteg -E b1,rgb,lsb,xy image.png | strings -n 4
+```
+
+---
+
+## 3. binwalk — Embedded File Extraction & Firmware Analysis
+
+binwalk scans binary files for embedded files, compressed data, and magic byte signatures. Useful for extracting hidden archives from images.
+
+### Install
+
+```bash
+sudo apt install -y binwalk
+```
+
+### Scan an image for embedded data
+
+```bash
+binwalk image.jpg
+```
+
+### Extract all embedded files
+
+```bash
+binwalk -e image.jpg
+# Creates a _image.jpg.extracted/ directory with all found files
+```
+
+### List extracted contents
+
+```bash
+ls -la _image.jpg.extracted/
+```
+
+### Example: Extract a ZIP hidden inside a JPEG
+
+```bash
+# Hide: cat cover.jpg secret.zip > combined.jpg
+# The combined file is a valid JPEG (viewers only read to the JPEG end marker)
+
+# Detect:
+binwalk combined.jpg
+# Shows: JPEG image data + Zip archive data
+
+# Extract:
+binwalk -e combined.jpg
+# Extracts the ZIP to _combined.jpg.extracted/
+```
+
+### Scan recursively
+
+```bash
+binwalk -Me combined.jpg
+```
+- `-M` = matryoshka (recursively scan extracted files)
+- `-e` = extract
+
+---
+
+## 4. outguess — JPEG Steganography with Statistical Preservation
+
+outguess embeds data while attempting to preserve the statistical properties of the JPEG, making it harder to detect with chi-square analysis.
+
+### Install
 
 ```bash
 sudo apt install -y outguess
+```
 
-# Embed
-outguess -d message.txt cover.jpg stego.jpg
+### Embed data
 
-# Extract
-outguess -r stego.jpg output.txt
+```bash
+outguess -d secret.txt cover.jpg stego.jpg
+```
+- `-d` = data file to embed
+
+### Extract data
+
+```bash
+outguess -r stego.jpg extracted.txt
+```
+- `-r` = retrieve
+
+### Check if a JPEG has outguess data
+
+```bash
+outguess -c stego.jpg
+# Reports compression/embedding statistics
+```
+
+### Specify a passphrase
+
+```bash
+outguess -k "mykey" -d secret.txt cover.jpg stego.jpg
+outguess -k "mykey" -r stego.jpg extracted.txt
 ```
 
 ---
 
-## 2. Audio Steganography
+## 5. Video Steganography with ffmpeg
 
-### Using SoX (hide data in WAV)
-
-```bash
-sudo apt install -y sox
-
-# Embed (combines audio with data)
-sox cover.wav -t wav -e signed-integer stego.wav delay 0 0
-
-# Or use a dedicated tool
-sudo apt install -y audacity
-# Open WAV → Effects → Steganography (plugin required)
-```
-
-### Using SilentEye
+### Hide a ZIP inside video metadata stream
 
 ```bash
-# GUI tool for audio/image
-sudo apt install -y silenteye
-```
-
-### DeepSound
-
-- Windows tool for hiding data in lossless audio (FLAC, WAV, APE)
-- Supports AES-256 encryption before embedding
-
----
-
-## 3. Video Steganography
-
-### Using ffmpeg
-
-```bash
-# Hide a zip archive inside video metadata
 ffmpeg -i original.mp4 -i secret.zip -codec copy -map 0 -map 1 output.mp4
-
-# Extract the hidden data
-ffmpeg -i output.mp4 -codec copy -map 0:1 extracted.zip
 ```
 
-### Frame-based hiding
+### Extract the hidden stream
 
 ```bash
-# Extract frames from video
-ffmpeg -i video.mp4 frames/frame_%04d.png
+ffmpeg -i output.mp4 -codec copy -map 0:1 -f rawvideo extracted.bin
+# Rename to .zip if it was a ZIP file
+```
 
-# Hide data in one or more frames using steghide
-steghide embed -cf frames/frame_0001.png -ef secret.txt
+### List all streams in a video file
 
-# Rebuild video with steganographic frames
-ffmpeg -i frames/frame_%04d.png -i audio.mp3 -c:v libx264 stego_video.mp4
+```bash
+ffprobe -v error -show_streams output.mp4 | grep -E "index|codec_name|codec_type"
+```
+
+Extra streams that don't match video/audio are likely steganographic attachments.
+
+### Frame-by-frame approach
+
+```bash
+# Extract frames
+mkdir frames && ffmpeg -i video.mp4 frames/frame_%04d.png
+
+# Embed in a specific frame
+steghide embed -cf frames/frame_0050.png -ef data.txt -p "pass"
+
+# Rebuild video (lossless on the stego frame, but noticeable if isolated)
 ```
 
 ---
 
-## 4. Text Steganography
+## 6. Text Steganography — Whitespace Encoding
 
-### Whitespace steganography
+Hiding data in whitespace (spaces vs tabs, trailing spaces) is invisible to readers.
 
-Spaces and tabs encode binary data. Invisible to readers.
+### Encode via spaces/tabs (Python)
 
 ```bash
-# Encode
-cat <<'SCRIPT' > hide.py
+python3 << 'PYEOF'
 import sys
 
-def encode(message, cover):
-    binary = ''.join(format(ord(c), '08b') for c in message)
-    bits = iter(binary)
+def whitespace_encode(secret: str, cover_text: str) -> str:
+    bits = ''.join(format(ord(c), '08b') for c in secret)
     result = []
-    for char in cover:
-        if char == ' ' and next(bits, None) == '1':
-            result.append('\t')
-        else:
-            result.append(char)
-    return ''.join(result)
+    bit_idx = 0
+    for line in cover_text.split('\n'):
+        out = line.rstrip()
+        if bit_idx < len(bits):
+            # Append trailing tabs for 1-bits, spaces for 0-bits
+            for b in bits[bit_idx:]:
+                out += '\t' if b == '1' else ' '
+                bit_idx += 1
+            break
+        result.append(out)
+    return '\n'.join(result)
 
-message = sys.argv[1]
+secret = "hideme"
 with open('cover.txt') as f:
     cover = f.read()
 with open('stego.txt', 'w') as f:
-    f.write(encode(message, cover))
-SCRIPT
-
-python3 hide.py "secret message" < cover.txt > stego.txt
+    f.write(whitespace_encode(secret, cover))
+print("Encoded to stego.txt")
+PYEOF
 ```
 
-### Zero-width characters
+### Decode
 
-Uses zero-width space (U+200B) and zero-width non-joiner (U+200C) to embed data invisibly.
+```bash
+python3 << 'PYEOF'
+with open('stego.txt') as f:
+    lines = f.readlines()
 
-```python
-# Encode data as zero-width chars
-text = "Hello world"
-hidden = "secret"
-bits = ''.join(format(ord(c), '08b') for c in hidden)
-zwsp = '\u200b'
-zwnj = '\u200c'
-result = text + ''.join(zwsp if b == '0' else zwnj for b in bits)
-
-# Save to file
-with open('stego.txt', 'w') as f:
-    f.write(result)
+for line in lines:
+    stripped = line.rstrip('\n')
+    trailing = line[len(stripped):]
+    if '\t' in trailing or (trailing.endswith(' ') and len(trailing) > 2):
+        bits = ''.join('1' if c == '\t' else '0' for c in trailing)
+        chars = [chr(int(bits[i:i+8], 2)) for i in range(0, len(bits) & ~7, 8)]
+        print(''.join(chars))
+        break
+PYEOF
 ```
 
 ---
 
-## 5. Network Steganography
+## 7. Detection — Manual Steps
 
-### Hide data in TCP/IP headers
-
-```bash
-# Using covert channel tools
-sudo apt install -y covert
-
-# Hide data in TCP sequence numbers
-covert -d data.txt -r receiver_ip -p 80
-```
-
-### DNS tunneling
+### Visual inspection of bit planes
 
 ```bash
-# Use dnscat2
-git clone https://github.com/iagox86/dnscat2.git
-cd dnscat2/server
-sudo gem install bundler
-bundle install
-ruby dnscat2.rb
-
-# Client side (runs commands over DNS queries)
-git clone https://github.com/lukebaggett/dnscat2-powershell.git
+# Use Python PIL to view bit planes
+python3 << 'PYEOF'
+from PIL import Image
+img = Image.open('suspicious.png')
+# Extract LSB plane (bit 0)
+pixels = list(img.getdata())
+lsb = [(p[0] & 1) * 255 for p in pixels]  # Red channel LSB
+lsb_img = Image.new('L', img.size)
+lsb_img.putdata(lsb)
+lsb_img.save('lsb_plane.png')
+print("Saved LSB plane to lsb_plane.png — look for patterns")
+PYEOF
 ```
 
-### ICMP tunneling
+### Size comparison (original vs modified)
 
 ```bash
-# Ping tunnel
-sudo apt install -y ptunnel
-
-# Server
-sudo ptunnel -p server_ip -lp 22 -da target_ip -dp 22
-
-# Client
-sudo ptunnel -p server_ip -lp 8000 -da target_ip -dp 22
+ls -la cover.jpg stego.jpg
+# steghide typically adds < 5% size increase on JPEG
+# Large differences suggest heavy embedding
 ```
+
+### File signature verification
+
+```bash
+file suspicious.jpg
+binwalk suspicious.jpg
+```
+
+If `file` says "JPEG image data" but `binwalk` finds ZIP/RAR/PGP headers trailing after the JPEG EOI marker, data is appended.
 
 ---
 
-## 6. Detection — Steganalysis
+## Tool Summary
 
-### Detect LSB manipulation
-
-```bash
-# Install stegdetect
-sudo apt install -y stegdetect
-
-# Analyze image
-stegdetect image.jpg
-```
-
-### Visual inspection
-
-```bash
-# Use stegsolve to view bit planes
-java -jar Stegsolve.jar
-# Open image → Browse bit planes → Look for patterns in LSB
-
-# Use GIMP
-# Open image → Colors → Decompose → RGB
-# Look at each channel's least significant bits
-```
-
-### Statistical analysis
-
-```bash
-# Install stegbreak
-sudo apt install -y stegbreak
-
-# Brute force passphrase on steghide
-stegbreak -r rules.txt -t 2 stego.jpg
-```
+| Tool | Media | Purpose | Install |
+|---|---|---|---|
+| `steghide` | JPEG, BMP, WAV | AES-encrypted embedding | `apt install steghide` |
+| `zsteg` | PNG, BMP | LSB detection/extraction | `gem install zsteg` |
+| `binwalk` | Any binary | Embedded file extraction | `apt install binwalk` |
+| `outguess` | JPEG | Statistical-preserving embedding | `apt install outguess` |
+| `ffmpeg` | Video | Stream attachment | `apt install ffmpeg` |
+| `exiftool` | Any | Metadata inspection | `apt install libimage-exiftool-perl` |
+| `strings` | Any | Extract readable text | Built-in |
+| `xxd` / `hexdump` | Any | Raw hex view | Built-in |
 
 ---
 
-## 7. Combined OpSec Workflow
+## Defense Notes
 
-```bash
-#!/bin/bash
-# 1. Encrypt message
-gpg --symmetric --cipher-algo AES256 message.txt
-# Output: message.txt.gpg
-
-# 2. Embed encrypted blob in image
-steghide embed -cf vacation.jpg -ef message.txt.gpg -p "$(openssl rand -base64 16)"
-
-# 3. Upload stego image (looks like a normal vacation photo)
-# Upload to imgur, social media, email, etc.
-
-# On the receiving end:
-# 4. Download image
-# 5. Extract
-steghide extract -sf vacation.jpg -p passphrase
-
-# 6. Decrypt
-gpg --decrypt message.txt.gpg
-```
+- **Always encrypt before embedding.** Stego without encryption is easily detected by statistical analysis.
+- Cover selection matters: high-resolution photos with complex textures and noise hide data better than simple logos or solid-color images.
+- JPEG is lossy — re-compressing after embedding may destroy the hidden data. Use PNG for exact recovery.
+- Steganography tools leave signatures: file size increase, statistical anomalies in LSB distribution, entropy differences.
+- Anti-forensics: after embedding, slightly resize or recompress the image (may damage the payload).
+- **Network steganography** — hiding data in TCP sequence numbers, DNS query timing, or ICMP payloads — is detectable by IDS/IPS with traffic analysis.
+- The best defense against steganography detection is a combination of: encryption (hides content) + steganography (hides existence) + plausible deniability (innocent carrier file).
 
 ---
 
-## Tools Summary
+## Legal Warning
 
-| Tool | Media | Purpose |
-|---|---|---|
-| `steghide` | JPEG, BMP, WAV | Embed/extract with AES encryption |
-| `zsteg` | PNG, BMP | Detect/extract LSB data |
-| `outguess` | JPEG | Embed/extract with random bit dispersal |
-| `stegsolve` | Images | Visual steganalysis (bit planes) |
-| `stegdetect` | Images | Statistical detection of stego |
-| `SoX` | WAV | Audio manipulation |
-| `ffmpeg` | Video | Frame/metadata hiding |
-| `silenteye` | Image/Audio | GUI steganography |
-| `covert` | Network | TCP/IP header hiding |
-
----
-
-## Security Notes
-
-- **Steganography is not encryption** — embed encrypted data, not plaintext
-- Known stego tools leave detectable signatures (file size changes, statistical anomalies)
-- **Cover selection matters** — a high-res photo with noise is better cover than a simple logo
-- Never reuse passphrases between embedding sessions
-- Anti-forensics: re-compress the image after embedding (may damage hidden data)
-- **Steganography + encryption** = best defense. Encryption hides the content, stego hides its existence
+Steganography is legal for personal privacy use. Using it to exfiltrate data without authorization or to conceal illegal content is a crime. In some jurisdictions, possession of steganography tools combined with encrypted data may be used as evidence of intent. Know your local laws.

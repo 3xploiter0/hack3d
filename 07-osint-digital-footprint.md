@@ -1,231 +1,383 @@
-# OSINT & Digital Footprint Reconnaissance
+# OSINT — Digital Footprint Reconnaissance
 
 ## Overview
 
-OSINT (Open Source Intelligence) is gathering publicly available information. When applied to yourself, it reveals what data leaks about you — so you can plug the holes.
+OSINT (Open Source Intelligence) is the collection and analysis of publicly available information. Applied to yourself, it reveals what data you leak online — email addresses, usernames, exposed services, leaked credentials, and metadata. Use this to audit your own exposure and plug the holes.
 
 ---
 
-## 1. IP & Connection Leaks
+## Warning
 
-### Check what your browser exposes
+Only use these techniques against your own accounts, infrastructure, or targets you have **explicit written permission** to investigate. Unauthorized scanning, scraping, or reconnaissance is illegal in most jurisdictions.
 
-Visit these sites (use Tor or a clean browser):
+---
 
-- https://browserleaks.com — everything: IP, WebRTC, DNS, canvas fingerprint
-- https://ipleak.net — IP and DNS leak test
-- https://ipinfo.io — geolocation, ISP, ASN
+## 1. theHarvester — Email, Domain, and Subdomain Enumeration
 
-### WebRTC leak test
+theHarvester queries multiple public sources (search engines, Shodan, certificate transparency) to gather emails, names, subdomains, IPs, and URLs associated with a domain.
 
-WebRTC can bypass your VPN/Tor and reveal your real IP:
+### Install
 
 ```bash
-# Disable WebRTC in Firefox:
-# about:config → media.peerconnection.enabled → false
+sudo apt update && sudo apt install -y theharvester
 ```
 
-### Check for IPv6 leaks
+### Basic usage
 
 ```bash
-curl -6 ifconfig.me
+# Gather emails and subdomains for a domain
+theHarvester -d example.com -b google,bing,yahoo,baidu
+
+# Include Shodan and crt.sh
+theHarvester -d example.com -b google,shodan,crt
+
+# Output to HTML report
+theHarvester -d example.com -b google,bing -f report.html
+
+# Limit results
+theHarvester -d example.com -b google -l 200
 ```
 
-If your VPN doesn't support IPv6, disable it:
+### Common data source flags
+
+| Flag | Source | What it finds |
+|---|---|---|
+| `-b google` | Google search | Emails, subdomains |
+| `-b bing` | Bing search | Emails, subdomains |
+| `-b crt` | crt.sh certificate transparency | All subdomains with SSL certs |
+| `-b linkedin` | LinkedIn | Employee names |
+| `-b shodan` | Shodan search engine | Open ports, banners |
+| `-b dnsdumpster` | DNSDumpster | DNS records |
+
+### Verify your own domain exposure
 
 ```bash
-# /etc/sysctl.conf
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
+theHarvester -d yourdomain.com -b google,bing,crt,shodan
+```
+
+Review the output: unexpected subdomains, exposed internal email addresses, or services you didn't know were public.
+
+---
+
+## 2. Sherlock — Username Search Across 300+ Platforms
+
+Sherlock checks whether a username exists on hundreds of social media sites, forums, and platforms.
+
+### Install
+
+```bash
+git clone https://github.com/sherlock-project/sherlock.git
+cd sherlock
+pip install -r requirements.txt --break-system-packages
+```
+
+### Usage
+
+```bash
+# Search a single username
+python3 sherlock --timeout 10 username123
+
+# Search and save to CSV
+python3 sherlock --timeout 10 --csv output.csv username123
+
+# Search and output only found accounts
+python3 sherlock --timeout 10 --print-found username123
+
+# Search multiple usernames
+python3 sherlock --timeout 10 username123 anotheruser456
+
+# Use Tor proxy (Tor daemon must be running)
+python3 sherlock --proxy socks5://127.0.0.1:9050 username123
+```
+
+### Output interpretation
+
+- `[+]` with green link = account found on that platform
+- `[-]` = no account found
+- `[?]` = rate-limited or blocked by platform
+
+### Clean up your footprint
+
+For each account you no longer use, visit the platform and delete or deactivate it. Check https://justdeleteme.xyz for deletion instructions per platform.
+
+---
+
+## 3. Holehe — Check If an Email Is Registered on Services
+
+Holehe determines whether an email address has accounts on various online services (without needing the password).
+
+### Install
+
+```bash
+pip install holehe --break-system-packages
+```
+
+### Usage
+
+```bash
+# Check a single email
+holehe user@example.com
+
+# Check with Tor proxy
+holehe --tor user@example.com
+
+# Output only registered services
+holehe user@example.com --only-used
+```
+
+### What holehe reveals
+
+Each service response indicates:
+- `[+]` = email is registered on this service
+- `[-]` = email is NOT registered
+- `[x]` = rate-limited or service blocked the check
+
+Common findings: email registered on adult sites, old forums, shopping platforms you forgot about — all linkable to your identity.
+
+---
+
+## 4. Email Breach Check (Have I Been Pwned)
+
+### Check if an email was in a known data breach
+
+```bash
+curl -s "https://haveibeenpwned.com/api/v3/breachedaccount/user@example.com" \
+  -H "hibp-api-key: YOUR_API_KEY" | python3 -m json.tool
+```
+
+Note: the v3 API requires a key (free at https://haveibeenpwned.com/API/Key). Alternative:
+
+```bash
+# Browser-based check (manual)
+firefox "https://haveibeenpwned.com/account/user@example.com"
+```
+
+### Check if a password has been leaked
+
+```bash
+# HIBP k-anonymity password check (doesn't send the full password)
+HASH=$(echo -n "yourpassword" | sha1sum | awk '{print toupper($1)}')
+PREFIX=${HASH:0:5}
+curl -s "https://api.pwnedpasswords.com/range/$PREFIX" | grep -i "${HASH:5}"
+# If found: this password appears in breach databases
 ```
 
 ---
 
-## 2. DNS Reconnaissance
+## 5. ExifTool — Metadata Extraction
 
-### Enumerate DNS records for a domain
+Images, PDFs, and office documents often contain GPS coordinates, camera model, timestamps, and authorship info.
+
+### Install
 
 ```bash
-# A, AAAA, MX, NS, TXT records
+sudo apt install -y libimage-exiftool-perl
+```
+
+### Extract all metadata from a file
+
+```bash
+exiftool photo.jpg
+exiftool document.pdf
+exiftool recording.wav
+```
+
+### Extract GPS coordinates
+
+```bash
+exiftool -gpslatitude -gpslongitude -gpsaltitude photo.jpg
+```
+
+### Strip ALL metadata (anonymize a file)
+
+```bash
+exiftool -all= -overwrite_original photo.jpg
+```
+
+### Strip everything EXCEPT orientation tag (preserve rotation)
+
+```bash
+exiftool -all= --exif:orientation -overwrite_original photo.jpg
+```
+
+### Batch-strip metadata from every image in a directory
+
+```bash
+exiftool -all= -overwrite_original -r ~/Pictures/
+```
+
+---
+
+## 6. DNS Reconnaissance
+
+### All DNS records for a domain
+
+```bash
 dig example.com ANY +short
+```
 
-# Subdomain brute-force
-for sub in $(cat subdomains.txt); do
-  host $sub.example.com | grep "has address"
-done
+### Specific record types
 
-# Reverse DNS lookup on an IP
+```bash
+dig example.com A +short       # IPv4
+dig example.com AAAA +short    # IPv6
+dig example.com MX +short      # Mail servers
+dig example.com NS +short      # Nameservers
+dig example.com TXT +short     # SPF, DKIM, verification tokens
+dig example.com CNAME +short   # Aliases
+dig example.com SOA +short     # Zone authority
+```
+
+### Reverse DNS (IP to hostname)
+
+```bash
 dig -x 1.2.3.4 +short
 ```
 
-### Passive DNS (historical records)
-
-Use services like:
-- https://securitytrails.com
-- https://crt.sh (SSL certificate transparency logs)
-- https://haveibeenpwned.com (check if your email was in a breach)
-
-### Certificate Transparency logs
+### Zone transfer attempt (misconfiguration test)
 
 ```bash
-curl -s "https://crt.sh/?q=example.com&output=json" | jq .
+dig @ns1.example.com example.com AXFR
 ```
 
-Shows all subdomains ever issued SSL certs for a domain.
+### Certificate Transparency log subdomain enumeration
+
+```bash
+curl -s "https://crt.sh/?q=%25.example.com&output=json" | python3 -c "
+import sys,json
+data = json.load(sys.stdin)
+names = set()
+for entry in data:
+    n = entry.get('name_value','')
+    for name in n.split('\n'):
+        names.add(name.strip())
+for name in sorted(names):
+    print(name)
+"
+```
+
+This reveals EVERY subdomain that ever had an SSL certificate issued — including internal, staging, and forgotten subdomains.
 
 ---
 
-## 3. Email & Username Recon
+## 7. Network Scanning (self-audit)
 
-### Check email breaches
-
-```bash
-curl -s "https://haveibeenpwned.com/api/v3/breachedaccount/test@example.com"
-```
-
-### Username search
-
-Tools to check if a username exists across hundreds of platforms:
-
-- https://whatsmyname.app
-- https://sherlock-project.github.io — CLI tool
+### Install nmap
 
 ```bash
-# Install Sherlock
-git clone https://github.com/sherlock-project/sherlock.git
-cd sherlock && pip install -r requirements.txt
-
-# Search a username
-python3 sherlock username123
-```
-
-### Email → Social media lookup
-
-- https://epieos.com — email reverse lookup
-- https://holehe.herokuapp.com — check which services an email is registered on
-
----
-
-## 4. Geolocation & Physical Recon
-
-### Extract metadata from media
-
-```bash
-# Install exiftool
-sudo apt install -y libimage-exiftool-perl
-
-# Extract ALL metadata
-exiftool photo.jpg
-
-# Check GPS coordinates
-exiftool -gpslatitude -gpslongitude photo.jpg
-```
-
-### Reverse image search
-
-- https://tineye.com
-- https://images.google.com
-- https://yandex.com/images (often best results)
-
-### Check if your address/phone is leaked
-
-- https://www.spokeo.com
-- https://www.whitepages.com
-- https://www.truepeoplesearch.com/optout (opt-out page)
-
----
-
-## 5. Network Reconnaissance (scan your own network)
-
-```bash
-# Install nmap
 sudo apt install -y nmap
+```
 
-# Scan your own local network
+### Scan your own public IP
+
+```bash
+nmap -sV -sC -p- your-public-ip
+```
+
+### Scan your local network
+
+```bash
 nmap -sn 192.168.1.0/24
-
-# Scan open ports on your VPS from outside
-nmap -sV -sC your-vps-ip
-
-# Check if ports leak your service
-nmap -p 51820 your-vps-ip  # WireGuard port visible?
-nmap -p 80,443 your-vps-ip # HTTP leaking?
 ```
 
-### Check firewall rules
+### Scan specific ports
 
 ```bash
-sudo iptables -L -n -v  # Current rules
-sudo nmap localhost      # What's open locally?
+nmap -sV -p 22,80,443,51820 your-public-ip
 ```
+
+### Check if your VPN port is visible
+
+```bash
+nmap -sU -p 51820 your-vps-ip
+# Open = visible to world, Filtered = firewall is working
+```
+
+### Check Shodan for your IP
+
+```bash
+curl -s "https://internetdb.shodan.io/YOUR_IP" | python3 -m json.tool
+```
+
+Shows open ports, CVEs, hostnames, and tags without needing an API key.
 
 ---
 
-## 6. Browser Fingerprinting
+## 8. Browser Fingerprinting Audit
 
-### What sites see about you
+### Check what your browser exposes
 
-- https://coveryourtracks.eff.org
-- https://amiunique.org
+Visit these sites (preferably from different browsers):
 
-### Check your fingerprint entropy
+- https://coveryourtracks.eff.org — EFF's fingerprint test (checks uniqueness)
+- https://browserleaks.com — full leak suite (IP, WebRTC, DNS, canvas, fonts)
+- https://amiunique.org — fingerprint entropy analysis
+- https://ipleak.net — WebRTC leak test
 
-Every unique combination of:
+### What constitutes your fingerprint
+
+- User-Agent string (browser, OS, version)
 - Screen resolution, color depth
-- Installed fonts
-- GPU renderer
-- Timezone, language
-- HTTP headers (User-Agent, Accept-Language)
-- Canvas fingerprint (GPU-drawn image hash)
+- Installed fonts (hundreds of unique font lists)
+- WebGL / Canvas fingerprint (GPU-drawn image hash)
+- AudioContext fingerprint
+- Timezone, language, keyboard layout
+- HTTP headers (Accept-Language, Accept-Encoding)
 
-With default Chrome/Firefox, you're likely **1 in millions**. Tor Browser aims for **1 in thousands** with identical fingerprints.
+With default Chrome or Firefox, you are likely **1 in millions**. Tor Browser standardizes all these to make every user look identical.
 
----
-
-## 7. Shodan — The Internet Device Search Engine
-
-Search for your own IP or devices:
+### WebRTC leak fix (Firefox)
 
 ```bash
-# CLI query
-curl -s "https://api.shodan.io/shodan/host/YOUR_IP?key=API_KEY"
+# Non-GUI approach: edit prefs.js
+PROFILE=$(find ~/.mozilla/firefox -maxdepth 2 -name "*.default*" -type d | head -1)
+echo 'user_pref("media.peerconnection.enabled", false);' >> "$PROFILE/prefs.js"
 ```
 
-https://www.shodan.io — search for exposed services, webcams, routers, IoT. Check if any of your devices are publicly exposed.
-
 ---
 
-## 8. Cleaning Up
+## 9. Cleanup Checklist
 
-| Leak type | Fix |
+| Leak Type | Tool / Action |
 |---|---|
-| Email in breach | Use aliases (SimpleLogin, AnonAddy), unique per service |
-| Real IP exposed | VPN + Tor; never browse without one |
-| EXIF in photos | Strip before uploading: `exiftool -all= photo.jpg` |
-| DNS leaks | Use encrypted DNS (DNSCrypt, dnscrypt-proxy) |
-| Browser fingerprint | Use Tor Browser or Brave with fingerprinting protection |
-| Social media footprint | Delete unused accounts; check https://justdeleteme.xyz |
-| Phone number leaked | Use burner number (Google Voice, MySudo) for non-critical |
-| Physical address leaked | PO box or virtual mailbox |
+| Email in breach | Use unique email aliases per service (SimpleLogin, AnonAddy) |
+| Username across platforms | Delete unused accounts; use different usernames per service |
+| EXIF in uploaded files | `exiftool -all= -overwrite_original file.jpg` |
+| DNS queries to ISP | Use encrypted DNS (dnscrypt-proxy) or tunnel through VPN |
+| Browser fingerprint | Tor Browser or Brave with fingerprint protection |
+| WebRTC IP leak | Disable WebRTC (`media.peerconnection.enabled = false`) |
+| IPv6 leak | Disable IPv6 if VPN doesn't support it |
+| Physical address in whois | Use domain privacy / WHOIS protection |
+| Phone number leaked | Use VOIP/burner numbers for non-critical accounts |
 
 ---
 
-## Tools Summary
+## Tool Summary
 
-| Tool | Purpose |
-|---|---|
-| `nmap` | Network/port scanning |
-| `dig` / `host` | DNS enumeration |
-| `exiftool` | Media metadata extraction |
-| `sherlock` | Username search across platforms |
-| `curl` (crt.sh) | Certificate transparency logs |
-| `browserleaks.com` | IP/WebRTC/DNS leak tests |
-| `haveibeenpwned.com` | Email breach check |
-| `shodan.io` | Internet device search |
-| `ctfr` / `subfinder` | Subdomain enumeration |
+| Tool | Purpose | Install |
+|---|---|---|
+| `theHarvester` | Email/subdomain enumeration | `apt install theharvester` |
+| `sherlock` | Username search (300+ sites) | `git clone` + `pip install` |
+| `holehe` | Email-to-service mapping | `pip install holehe` |
+| `exiftool` | Metadata extraction and stripping | `apt install libimage-exiftool-perl` |
+| `nmap` | Network/port scanning | `apt install nmap` |
+| `dig` | DNS record enumeration | `apt install dnsutils` |
+| `curl` + crt.sh | Certificate transparency enumeration | Already installed |
 
 ---
 
-## Ethical Warning
+## Defense Notes
 
-These techniques should only be used against **your own infrastructure** or systems you have **explicit written permission** to test. Unauthorized scanning is illegal in most jurisdictions.
+- Audit yourself before someone else does. Run theHarvester and Sherlock on your own info monthly.
+- Every online account creates a data breadcrumb. Assume everything you post publicly is permanent and searchable.
+- Use different usernames across platforms to prevent cross-site correlation.
+- Use unique email aliases (SimpleLogin, AnonAddy, or `+` tags) to identify who sells your data.
+- Strip EXIF from every photo before uploading anywhere.
+- Register your domain with WHOIS privacy to hide your name and address.
+- Check https://haveibeenpwned.com regularly — set up domain monitoring if you own a domain.
+
+---
+
+## Legal Warning
+
+These tools query publicly available information. Using them against your own accounts and systems is legal. Using them against third parties without consent may violate CFAA (US), Computer Misuse Act (UK), or equivalent laws in your jurisdiction. Scanning services you don't own is illegal in most countries. Always obtain explicit written authorization before testing any system you do not own.

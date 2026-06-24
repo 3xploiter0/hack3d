@@ -1,253 +1,418 @@
-# Containerization & Sandboxing
+# Containerization & Sandboxing — Isolated Execution Environments
 
 ## Overview
 
-Isolate apps and browsing sessions so a compromise in one doesn't leak data from another. Each session gets a fresh, isolated environment with no access to your real system.
+Isolate applications so a compromise in one doesn't expose everything else. Each tool provides progressively stronger isolation at increasing overhead cost: Firejail (lightweight) → Bubblewrap → Docker → systemd-nspawn → KVM/QEMU (full VM).
 
 ---
 
-## 1. Firejail — Lightweight App Sandboxing
+## 1. Firejail — Application Sandbox (Kernel Namespaces)
 
-Firejail uses Linux namespaces to sandbox applications with minimal overhead.
+Firejail wraps existing applications in Linux namespaces with zero configuration for most apps.
 
 ### Install
 
 ```bash
-sudo apt install -y firejail firejail-profiles
+sudo apt update && sudo apt install -y firejail firejail-profiles
 ```
 
-### Basic Usage
+### Quick start
 
 ```bash
-# Run Firefox isolated
-firejail firefox
-
-# Run with a custom profile (no network, no home access)
-firejail --net=none firefox
-
-# Run without network, no /home access, no /tmp
-firejail --net=none --noroot firefox
-
-# Completely disposable browser
+# Sandbox Firefox — private home, no access to real files
 firejail --private firefox
-# Creates a temporary home directory — nothing persists
+
+# Sandbox any program
+firejail --private vlc
+firejail --private libreoffice
 ```
 
-### Network Isolation
+### Network control
 
 ```bash
-# Run with no network access at all
-firejail --net=none some-app
+# No network access at all
+firejail --net=none evince document.pdf
 
-# Run through Tor (SOCKS proxy)
+# Route through specific interface (VPN)
+firejail --net=wg0 firefox
+
+# Route through Tor (requires tor daemon running on port 9050)
 firejail --net=eth0 --dns=127.0.0.1 --tor firefox
 
-# Run in isolated network namespace
-firejail --net=eth0 --ip=10.10.10.10 firefox
+# Custom bridge IP
+firejail --net=eth0 --ip=10.10.20.30 firefox
 ```
 
-### File System Restrictions
+### Filesystem hardening
 
 ```bash
-# Read-only home
-firejail --read-only=~ firefox
+# Read-only home (can't modify or delete files)
+firejail --read-only=~/ firefox
 
-# Block specific directories
-firejail --blacklist=~/.ssh firefox
+# Read-only entire /home
+firejail --read-only=/home firefox
 
-# Only allow specific directories
-firejail --whitelist=~/Downloads firefox
+# Blacklist directories (invisible to process)
+firejail --blacklist=~/.ssh --blacklist=~/.gnupg firefox
 
-# Private home (empty, temporary)
-firejail --private=~/sandbox-home firefox
+# Whitelist mode (only specific paths visible)
+firejail --whitelist=~/Downloads --whitelist=/tmp firefox
+
+# Private tmp directory
+firejail --private-tmp firefox
+
+# Full private mode (empty temporary home, wiped on exit)
+firejail --private firefox
 ```
 
-### Persistent Profiles
+### Custom profiles
 
 ```bash
-# Copy default profile
-cp /etc/firejail/firefox.profile ~/.config/firejail/
+# Copy default profile and customize
+mkdir -p ~/.config/firejail
+cp /etc/firejail/firefox.profile ~/.config/firejail/firefox.local
 
-# Edit and customize
-# Example additions:
-# readonly ${HOME}
-# netfilter /etc/firejail/nonet.net
-# private
-# caps.drop all
+# Edit to add restrictions
+echo "net none" >> ~/.config/firejail/firefox.local
+echo "blacklist \${HOME}/.mozilla" >> ~/.config/firejail/firefox.local
 ```
 
-### Browser Profiles
+### List running sandboxes
 
 ```bash
-# Different Firefox profiles for different contexts
-firejail --profile=work firefox -P work -no-remote
-firejail --profile=personal firefox -P personal -no-remote
-firejail --profile=banking firefox -P banking -no-remote
+firejail --list
+firejail --tree
+```
+
+### Join a running sandbox
+
+```bash
+# Open a shell inside an existing sandbox
+firejail --join=PID
 ```
 
 ---
 
-## 2. Docker — Full Container Isolation
+## 2. Bubblewrap (bwrap) — Minimal, Unprivileged Sandbox
+
+Bubblewrap creates Linux namespaces without root. Used by Flatpak internally. No daemon, no setuid, minimal attack surface.
+
+### Install
+
+```bash
+sudo apt install -y bubblewrap
+```
+
+### Basic usage
+
+```bash
+# Sandbox with a new root filesystem
+bwrap \
+  --ro-bind /usr /usr \
+  --ro-bind /bin /bin \
+  --ro-bind /lib /lib \
+  --ro-bind /lib64 /lib64 \
+  --ro-bind /etc /etc \
+  --proc /proc \
+  --dev /dev \
+  --tmpfs /tmp \
+  --unshare-all \
+  --die-with-parent \
+  bash
+
+# Inside this shell: no /home, no network, no /sys, no PID visibility
+```
+
+### Network isolation
+
+```bash
+bwrap \
+  --ro-bind /usr /usr \
+  --ro-bind /lib /lib \
+  --ro-bind /lib64 /lib64 \
+  --ro-bind /bin /bin \
+  --proc /proc \
+  --unshare-net \
+  --unshare-all \
+  bash
+
+# ping, curl, and any network tool will fail — no network namespace
+```
+
+### Shared directory (private copy)
+
+```bash
+bwrap \
+  --bind /usr /usr \
+  --bind /lib /lib \
+  --bind /bin /bin \
+  --proc /proc \
+  --tmpfs /home \
+  --bind ~/sandbox-data /home/user \
+  bash
+```
+
+### Bubblewrap as a disposable browser launcher
+
+```bash
+#!/bin/bash
+# Ephemeral Firefox via bubblewrap
+mkdir -p /tmp/ephemeral-firefox
+
+bwrap \
+  --bind / / \
+  --tmpfs /home \
+  --tmpfs /tmp \
+  --bind /tmp/ephemeral-firefox /home/user \
+  --unshare-ipc \
+  --unshare-pid \
+  --dev /dev \
+  --proc /proc \
+  --die-with-parent \
+  firefox --no-remote
+
+rm -rf /tmp/ephemeral-firefox
+```
+
+---
+
+## 3. Docker — Full Container Isolation
 
 ### Install
 
 ```bash
 sudo apt install -y docker.io
 sudo systemctl enable --now docker
-sudo usermod -aG docker $USER
+sudo usermod -aG docker "$USER"
+# Log out and back in for group change
+```
+
+### Disposable browser via Docker
+
+```bash
+docker run -d \
+  --name=firefox \
+  --rm \
+  -p 5800:5800 \
+  -v /tmp/.X11-unix:/tmp/.X11-unix:ro \
+  -e DISPLAY="$DISPLAY" \
+  lscr.io/linuxserver/firefox:latest
+
+# Access at http://localhost:5800 (web-based VNC interface)
+```
+
+### Run app isolated with no network
+
+```bash
+docker run --rm --network none alpine:latest ash -c "ping google.com"
+# Returns: ping: bad address — network is blocked
+```
+
+### Route container through Tor
+
+```bash
+# Start Tor proxy container
+docker run -d --name tor-socks -p 9050:9050 dperson/torproxy
+
+# Run a command proxied through Tor
+docker run --rm \
+  --network host \
+  alpine:latest ash -c "apk add curl && curl --socks5 127.0.0.1:9050 https://check.torproject.org/api/ip"
+```
+
+### Persistent isolated workspace
+
+```bash
+docker volume create work-vol
+docker run -it --rm \
+  --mount source=work-vol,target=/workspace \
+  ubuntu:latest bash
+# Files in /workspace persist across container runs
+```
+
+### RAM-only container (no disk writes)
+
+```bash
+docker run --rm --tmpfs /tmp:size=256M --tmpfs /run:size=64M alpine:latest ash
+```
+
+### Stop and remove all containers
+
+```bash
+docker stop $(docker ps -aq) 2>/dev/null
+docker rm $(docker ps -aq) 2>/dev/null
+```
+
+---
+
+## 4. systemd-nspawn — Lightweight System Containers
+
+systemd-nspawn creates a full OS container without a Docker daemon. Uses kernel namespaces directly.
+
+### Install
+
+```bash
+sudo apt install -y systemd-container debootstrap
+```
+
+### Create a minimal Debian container
+
+```bash
+sudo debootstrap --include=systemd,dbus stable /var/lib/machines/debian-base
+```
+
+### Boot the container
+
+```bash
+sudo systemd-nspawn -D /var/lib/machines/debian-base -b
+```
+
+This boots a full init system inside the container. Log in as `root` (no password initially).
+
+### Boot with networking (macvlan)
+
+```bash
+sudo systemd-nspawn \
+  -D /var/lib/machines/debian-base \
+  --network-macvlan=eth0 \
+  --boot
+```
+
+### Boot with X11 sharing
+
+```bash
+sudo systemd-nspawn \
+  -D /var/lib/machines/debian-base \
+  --bind=/tmp/.X11-unix \
+  --setenv=DISPLAY="$DISPLAY" \
+  --boot
+```
+
+### Register as a systemd machine (manage via machinectl)
+
+```bash
+# List machines
+sudo machinectl list
+
+# Start registered container
+sudo machinectl start debian-base
+
+# Get a shell inside
+sudo machinectl shell debian-base
+
+# Power off
+sudo machinectl poweroff debian-base
+```
+
+### Isolated network (virtual ethernet pair)
+
+```bash
+sudo systemd-nspawn \
+  -D /var/lib/machines/debian-base \
+  --network-veth \
+  --boot
+```
+
+---
+
+## 5. KVM/QEMU — Full Virtual Machine (Hardware-Level Isolation)
+
+Strongest isolation. Each VM has its own kernel, no shared memory with host.
+
+### Install
+
+```bash
+sudo apt install -y qemu-kvm libvirt-daemon-system libvirt-clients virt-manager bridge-utils
+sudo systemctl enable --now libvirtd
+sudo usermod -aG libvirt "$USER"
 # Log out and back in
 ```
 
-### Run a disposable browser
+### Launch a live ISO (Tails, Kali)
 
 ```bash
-# Pull a browser image
-docker run -d \
-  --name disposable-browser \
-  --rm \
-  -e DISPLAY=$DISPLAY \
-  -v /tmp/.X11-unix:/tmp/.X11-unix \
-  jlesage/firefox
-
-# Access at http://localhost:5800
+qemu-system-x86_64 \
+  -enable-kvm \
+  -m 4096 \
+  -smp 2 \
+  -cdrom tails-amd64-6.12.img \
+  -boot d \
+  -netdev user,id=net0 -device e1000,netdev=net0 \
+  -vga virtio \
+  -display gtk
 ```
 
-### Run through Tor
+### Create and boot a VM from disk image
 
 ```bash
-# Start Tor container
-docker run -d --name tor-proxy dperson/torproxy
+# Create disk image
+qemu-img create -f qcow2 vm-disk.qcow2 20G
 
-# Run app through Tor
-docker run --rm \
-  --net container:tor-proxy \
-  alpine sh -c "apk add curl && curl --socks5 tor-proxy:9050 ifconfig.me"
+# Boot with disk
+qemu-system-x86_64 \
+  -enable-kvm \
+  -m 4096 \
+  -smp 4 \
+  -drive file=vm-disk.qcow2,format=qcow2 \
+  -cdrom ubuntu.iso \
+  -boot d \
+  -netdev user,id=net0 -device e1000,netdev=net0
 ```
 
-### Run with no network at all
+### Snapshot and rollback (no persistent changes)
 
 ```bash
-docker run --rm --network none alpine sh
-```
-
-### Persistent isolated environments
-
-```bash
-# Create a dedicated Docker volume for each container
-docker volume create work-env
-docker run -it --mount source=work-env,target=/home/user ubuntu bash
-```
-
----
-
-## 3. Systemd-nspawn — Lightweight Container
-
-No Docker daemon needed, uses kernel namespaces directly.
-
-```bash
-# Install
-sudo apt install -y systemd-container
-
-# Create a minimal Debian container
-sudo debootstrap stable /var/lib/machines/debian
-
-# Boot it
-sudo systemd-nspawn -D /var/lib/machines/debian
-
-# With networking and X11
-sudo systemd-nspawn \
-  --bind=/tmp/.X11-unix \
-  --setenv=DISPLAY=$DISPLAY \
-  -D /var/lib/machines/debian
+qemu-system-x86_64 \
+  -enable-kvm \
+  -m 4096 \
+  -drive file=vm-disk.qcow2,format=qcow2 \
+  -snapshot
+# With -snapshot, ALL changes are discarded on exit
 ```
 
 ---
 
-## 4. Virtual Machines — Strongest Isolation
+## 6. Quick Reference
 
-Heavier, but complete isolation at the hardware level.
-
-### QEMU/KVM (Linux)
-
-```bash
-sudo apt install -y qemu-kvm libvirt-daemon virt-manager
-
-# Create a VM with virt-manager (GUI)
-virt-manager
-
-# Or CLI (lightweight)
-qemu-system-x86_64 -enable-kvm -m 2048 -cdrom tails.iso
-```
-
-### Vagrant (repeatable VMs)
-
-```bash
-vagrant init ubuntu/focal64
-vagrant up
-vagrant ssh
-# Destroy when done
-vagrant destroy -f
-```
+| Tool | Isolation Level | Overhead | Privileges Required | Use Case |
+|---|---|---|---|---|
+| Firejail | Process namespace | Very low | setuid (root-installed) | Quick browser sandbox |
+| Bubblewrap | User namespace | Very low | None (unprivileged) | Script sandboxing |
+| Docker | Container | Low | Root (or docker group) | Service isolation |
+| systemd-nspawn | Container | Low | Root | Full OS in container |
+| KVM/QEMU | Hardware VM | High | Root / KVM group | Maximum security |
 
 ---
 
-## 5. Qubes OS — Security by Compartmentalization
+## Defense Notes
 
-Not a tool but an entire OS built on Xen hypervisor. Each app runs in its own VM (called a "qube").
-
-- Dedicated qube for banking, one for work, one for personal browsing
-- Copy/paste and file sharing require explicit action
-- Networking qube routes traffic through Tor/VPN
-
-https://www.qubes-os.org
+- **No sandbox replaces operational security.** A sandboxed browser that logs into Facebook still identifies you.
+- Firejail and bubblewrap share the host kernel — a kernel exploit may escape the sandbox.
+- Docker containers share the host kernel. Use VMs for untrusted code execution.
+- systemd-nspawn provides weaker isolation than Docker on some metrics (fewer seccomp filters by default).
+- KVM/QEMU is the gold standard — separate kernel, separate memory space, hardware-enforced isolation.
+- **Clipboard sharing** between sandbox and host leaks data. Disable shared clipboards.
+- **Bind mounts** to the host filesystem allow a sandboxed process to read/write real files. Only mount what's necessary.
+- **X11 sharing** allows keylogging and screen capture from sandbox to host. Use Wayland or disable X11 forwarding for untrusted apps.
 
 ---
 
-## 6. Per-Session Strategies
-
-### Ephemeral Browser Profiles
+## Ephemeral Session Script (Firejail)
 
 ```bash
 #!/bin/bash
-# Create a fresh Firefox profile per session
-PROFILE_DIR=$(mktemp -d /tmp/firefox-XXXXXX)
-firefox -no-remote -profile "$PROFILE_DIR"
-rm -rf "$PROFILE_DIR"
-```
+# Launch Firefox with a completely disposable profile
+# Nothing persists after closing
+PROFILE=$(mktemp -d)
+firejail --private="$PROFILE" --private-tmp --net=none firefox -no-remote
+rm -rf "$PROFILE"
 
-### Firejail + Tor per Tab
-
-```bash
-# Each tab in a separate sandbox
-firejail --private --net=eth0 --tor firefox -new-tab "https://example.com"
-```
-
-### Docker + RAM Disk (no traces)
-
-```bash
-# Everything in RAM, wiped on shutdown
-docker run --rm --tmpfs /tmp:size=100M alpine sh
+# Or even simpler:
+firejail --private firefox
 ```
 
 ---
 
-## 7. Quick Reference
+## Legal Warning
 
-| Tool | Isolation level | Overhead | Persistence | Use case |
-|---|---|---|---|---|
-| Firejail | Process namespace | Very low | Optional | Quick browser sandbox |
-| Docker | Container | Low | Configurable | App isolation, dev envs |
-| systemd-nspawn | Container | Low | Configurable | Lightweight full OS |
-| KVM/QEMU | Hardware VM | High | Configurable | Max isolation, Tails |
-| Qubes | Hypervisor | High | By design | Ultimate compartmentalization |
-
----
-
-## Security Notes
-
-- **No sandbox replaces operational security** — behavior still matters
-- Firejail can be escaped by privileged processes — use VMs for high-risk activities
-- Docker containers share the host kernel — a kernel exploit breaks isolation
-- VMs are the strongest isolation without dedicated hardware
-- **Config file extraction:** if you store keys/configs on the host, sandboxed apps can still read them if bind-mounted
-- **Clipboard sharing** leaks data between sandboxes — disable shared clipboards
+Sandboxing is a security tool. Using it to contain malware analysis, exploit development, or security research is legal. Using it to bypass corporate security controls or conduct unauthorized access is not.
